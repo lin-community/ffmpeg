@@ -1,0 +1,309 @@
+//! Video scaling (`SwsScaler`) and audio resampling (`SwrResampler`) wrappers with strict bounds checks.
+
+import core.ffi
+import dynload
+
+const SWS_BILINEAR: I32 = 2
+
+struct SwsState {
+	lock: dynload.LoaderLock
+	vtable: ^FfmpegVtable
+	swsCtx: ?*ffi.CVoid
+	srcMinBytes: I64
+	dstMinBytes: I64
+	closed: Bool
+}
+
+/// Video pixel format converter and scaler wrapping `SwsContext`.
+pub struct SwsScaler {
+	state: ^SwsState
+}
+
+def SwsScaler {
+	/// Creates a scaler from `(srcW, srcH, srcFmt)` to `(dstW, dstH, dstFmt)`.
+	pub fun New(
+		lib: FfmpegLib,
+		srcW: I64,
+		srcH: I64,
+		srcFmt: I32,
+		dstW: I64,
+		dstH: I64,
+		dstFmt: I32
+	) -> SwsScaler ! FfmpegError {
+		let bounds = try ValidateScaleParams(srcW, srcH, srcFmt, dstW, dstH, dstFmt)
+		let tbl = try ActiveVtable(lib)
+		if tbl.isMock {
+			let mock = match tbl.mock {
+				.Some(m) => m
+				.None => return .Err(FfmpegError.New(.NotLoaded, "mock backend missing"))
+			}
+			mock.lock.Acquire()
+			if mock.failOpen {
+				mock.lock.Release()
+				return .Err(FfmpegError.New(.OpenFailed, "mock sws_getContext failed"))
+			}
+			mock.swsAllocCount += 1
+			mock.lock.Release()
+			return .Ok(SwsScaler{
+				state: box SwsState{
+					lock: dynload.LoaderLock.New()
+					vtable: tbl
+					swsCtx: .None
+					srcMinBytes: bounds.0
+					dstMinBytes: bounds.1
+					closed: false
+				}
+			})
+		}
+
+		let fnGet = match tbl.swsGetContext {
+			.Some(f) => f
+			.None => return .Err(FfmpegError.New(.SymbolNotFound, "sws_getContext missing"))
+		}
+		// SAFETY: Dimensions and formats have been validated to fit in signed 32-bit integers.
+		let ctx = unsafe {
+			fnGet.Call(
+				srcW as I32,
+				srcH as I32,
+				srcFmt,
+				dstW as I32,
+				dstH as I32,
+				dstFmt,
+				SWS_BILINEAR,
+				.None,
+				.None,
+				.None
+			)
+		}
+		if ctx == .None {
+			return .Err(FfmpegError.New(.OpenFailed, "sws_getContext returned NULL"))
+		}
+		.Ok(SwsScaler{
+			state: box SwsState{
+				lock: dynload.LoaderLock.New()
+				vtable: tbl
+				swsCtx: ctx
+				srcMinBytes: bounds.0
+				dstMinBytes: bounds.1
+				closed: false
+			}
+		})
+	}
+
+	/// Scales `srcRgbaOrPlanes` into pre-allocated `dst`, enforcing strict buffer bounds.
+	pub fun ScaleInto(var self, srcRgbaOrPlanes: Slice[U8], var dst: List[U8]) -> Unit ! FfmpegError {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		if state.closed {
+			return .Err(FfmpegError.New(.Closed, "SwsScaler is closed"))
+		}
+		if srcRgbaOrPlanes.Len() < state.srcMinBytes {
+			return .Err(FfmpegError.New(.InvalidArgument, "source buffer too small for configured dimensions/format"))
+		}
+		if dst.Len() < state.dstMinBytes {
+			return .Err(FfmpegError.New(.InvalidArgument, "destination buffer too small for configured dimensions/format"))
+		}
+		if state.vtable.isMock {
+			if let .Some(m) = state.vtable.mock {
+				m.lock.Acquire()
+				m.swsCallCount += 1
+				m.lock.Release()
+			}
+			_ = CopySliceIntoList(srcRgbaOrPlanes, var dst)
+			return .Ok(.())
+		}
+		// Native sws_scale requires planar pointer/stride arrays matching an ABI-verified shim.
+		.Err(FfmpegError.New(
+			.UnsupportedAbi,
+			"native sws_scale requires ABI-verified planar shim for FFmpeg " + state.vtable.abiEra.ToString()
+		))
+	}
+
+	/// Returns `true` if `Close` has already been called.
+	pub fun IsClosed(self) -> Bool {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		state.closed
+	}
+
+	/// Frees the underlying `SwsContext` idempotently.
+	pub fun Close(var self) {
+		let state = self.state
+		var ctxToFree: ?*ffi.CVoid = .None
+		var shouldFreeMock = false
+		state.lock.Acquire()
+		if !state.closed {
+			state.closed = true
+			ctxToFree = state.swsCtx
+			state.swsCtx = .None
+			shouldFreeMock = state.vtable.isMock
+		}
+		state.lock.Release()
+		if shouldFreeMock {
+			if let .Some(m) = state.vtable.mock {
+				m.lock.Acquire()
+				m.swsFreeCount += 1
+				m.lock.Release()
+			}
+			return
+		}
+		if ctxToFree != .None {
+			if let .Some(fnFree) = state.vtable.swsFreeContext {
+				// SAFETY: ctxToFree was allocated by sws_getContext and is freed exactly once.
+				unsafe {
+					fnFree.Call(ctxToFree)
+				}
+			}
+		}
+	}
+}
+
+struct SwrState {
+	lock: dynload.LoaderLock
+	vtable: ^FfmpegVtable
+	swrCtx: ?*ffi.CVoid
+	inRate: I64
+	inChannels: I64
+	inSampleBytes: I64
+	outRate: I64
+	outChannels: I64
+	outSampleBytes: I64
+	closed: Bool
+}
+
+/// Audio resampler wrapping `SwrContext`.
+pub struct SwrResampler {
+	state: ^SwrState
+}
+
+def SwrResampler {
+	/// Creates a resampler converting between `(inRate, inChannels, inFmt)` and `(outRate, outChannels, outFmt)`.
+	pub fun New(
+		lib: FfmpegLib,
+		inRate: I64,
+		inChannels: I64,
+		inFmt: I32,
+		outRate: I64,
+		outChannels: I64,
+		outFmt: I32
+	) -> SwrResampler ! FfmpegError {
+		let bps = try ValidateResampleParams(inRate, inChannels, inFmt, outRate, outChannels, outFmt)
+		let tbl = try ActiveVtable(lib)
+		if tbl.isMock {
+			let mock = match tbl.mock {
+				.Some(m) => m
+				.None => return .Err(FfmpegError.New(.NotLoaded, "mock backend missing"))
+			}
+			mock.lock.Acquire()
+			if mock.failOpen {
+				mock.lock.Release()
+				return .Err(FfmpegError.New(.OpenFailed, "mock swr_alloc_set_opts2 failed"))
+			}
+			mock.swrAllocCount += 1
+			mock.lock.Release()
+			return .Ok(SwrResampler{
+				state: box SwrState{
+					lock: dynload.LoaderLock.New()
+					vtable: tbl
+					swrCtx: .None
+					inRate: inRate
+					inChannels: inChannels
+					inSampleBytes: bps.0
+					outRate: outRate
+					outChannels: outChannels
+					outSampleBytes: bps.1
+					closed: false
+				}
+			})
+		}
+		// FFmpeg 6/7/8 swr_alloc_set_opts2 takes AVChannelLayout by pointer, requiring an ABI-verified shim.
+		.Err(FfmpegError.New(
+			.UnsupportedAbi,
+			"native swr_alloc_set_opts2 requires ABI-verified AVChannelLayout shim for FFmpeg " + tbl.abiEra.ToString()
+		))
+	}
+
+	/// Resamples `inFrames` of audio from `srcSamples` into pre-allocated `dst`, returning output frame count.
+	pub fun ConvertInto(var self, srcSamples: Slice[U8], inFrames: I64, var dst: List[U8]) -> I64 ! FfmpegError {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		if state.closed {
+			return .Err(FfmpegError.New(.Closed, "SwrResampler is closed"))
+		}
+		let outFrames = try EstimateResampledFrames(inFrames, state.inRate, state.outRate)
+		if inFrames == 0 {
+			return .Ok(0)
+		}
+		let srcMin = inFrames * state.inChannels * state.inSampleBytes
+		let dstMin = outFrames * state.outChannels * state.outSampleBytes
+		if srcSamples.Len() < srcMin {
+			return .Err(FfmpegError.New(.InvalidArgument, "source audio buffer too small for frame count"))
+		}
+		if dst.Len() < dstMin {
+			return .Err(FfmpegError.New(.InvalidArgument, "destination audio buffer too small for resampled output"))
+		}
+		if state.vtable.isMock {
+			if let .Some(m) = state.vtable.mock {
+				m.lock.Acquire()
+				m.swrCallCount += 1
+				m.lock.Release()
+			}
+			_ = CopySliceIntoList(srcSamples, var dst)
+			return .Ok(outFrames)
+		}
+		.Err(FfmpegError.New(
+			.UnsupportedAbi,
+			"native swr_convert requires ABI-verified shim for FFmpeg " + state.vtable.abiEra.ToString()
+		))
+	}
+
+	/// Returns `true` if `Close` has already been called.
+	pub fun IsClosed(self) -> Bool {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		state.closed
+	}
+
+	/// Frees the underlying `SwrContext` idempotently.
+	pub fun Close(var self) {
+		let state = self.state
+		var ctxToFree: ?*ffi.CVoid = .None
+		var shouldFreeMock = false
+		state.lock.Acquire()
+		if !state.closed {
+			state.closed = true
+			ctxToFree = state.swrCtx
+			state.swrCtx = .None
+			shouldFreeMock = state.vtable.isMock
+		}
+		state.lock.Release()
+		if shouldFreeMock {
+			if let .Some(m) = state.vtable.mock {
+				m.lock.Acquire()
+				m.swrFreeCount += 1
+				m.lock.Release()
+			}
+			return
+		}
+		if ctxToFree != .None {
+			if let .Some(fnFree) = state.vtable.swrFree {
+				// SAFETY: ctxToFree was allocated by swr_alloc_set_opts2 and is freed exactly once.
+				unsafe {
+					fnFree.Call(&ctxToFree)
+				}
+			}
+		}
+	}
+}

@@ -1,0 +1,27 @@
+//! Optional live-library smoke test that gracefully skips when FFmpeg is not installed on the host.
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Test
+fun TestLiveFfmpegProbeOrSkip(t: ^testing.Test) {
+	match FfmpegLib.LoadDefault() {
+		.Ok(lib) => {
+			t.Assert(lib.IsLoaded())
+			match lib.Versions() {
+				.Ok(vs) => {
+					Println("live FFmpeg detected: " + vs.ToString())
+					t.Assert(vs.AvFormatMajor() >= 60u32 && vs.AvFormatMajor() <= 62u32)
+				}
+				.Err(e) => t.Fail("Versions failed on live FFmpeg: " + e.ToString())
+			}
+			match lib.ProbeHwDecoders() {
+				.Ok(devs) => Println("live FFmpeg hw decoders count=" + devs.Len().ToString())
+				.Err(e) => t.Fail("ProbeHwDecoders failed on live FFmpeg: " + e.ToString())
+			}
+		}
+		.Err(e) => {
+			Println("skip TestLiveFfmpegProbeOrSkip: " + e.ToString())
+		}
+	}
+}

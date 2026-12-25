@@ -1,0 +1,507 @@
+//! FFmpeg 6/7/8 ABI version decoding, era validation, `AVERROR` mapping, bounds checks, and library candidate resolution.
+
+import dynload
+import std.os
+import std.path
+
+/// Packed version integers returned by `av*_version()` / `sws*_version()` / `swr*_version()`.
+pub struct FfmpegVersions {
+	pub avformat: U32
+	pub avcodec: U32
+	pub avutil: U32
+	pub swscale: U32
+	pub swresample: U32
+}
+
+def FfmpegVersions {
+	/// Returns the major component of `libavformat`.
+	pub fun AvFormatMajor(self) -> U32 {
+		DecodeVersionMajor(self.avformat)
+	}
+
+	/// Returns the major component of `libavcodec`.
+	pub fun AvCodecMajor(self) -> U32 {
+		DecodeVersionMajor(self.avcodec)
+	}
+
+	/// Returns the major component of `libavutil`.
+	pub fun AvUtilMajor(self) -> U32 {
+		DecodeVersionMajor(self.avutil)
+	}
+
+	/// Returns the major component of `libswscale`.
+	pub fun SwScaleMajor(self) -> U32 {
+		DecodeVersionMajor(self.swscale)
+	}
+
+	/// Returns the major component of `libswresample`.
+	pub fun SwResampleMajor(self) -> U32 {
+		DecodeVersionMajor(self.swresample)
+	}
+}
+
+def FfmpegVersions: ToString {
+	pub fun ToString(self) -> String {
+		"avformat=" + FormatFfmpegVersion(self.avformat) + " avcodec=" +
+			FormatFfmpegVersion(self.avcodec) + " avutil=" + FormatFfmpegVersion(self.avutil) +
+			" swscale=" + FormatFfmpegVersion(self.swscale) + " swresample=" +
+			FormatFfmpegVersion(self.swresample)
+	}
+}
+
+/// Validated FFmpeg major era ABI descriptor (6.x, 7.x, or 8.x).
+pub struct FfmpegAbiLayout {
+	pub era: I32
+	pub avformatMajor: U32
+	pub avcodecMajor: U32
+	pub avutilMajor: U32
+	pub swscaleMajor: U32
+	pub swresampleMajor: U32
+}
+
+/// Returns the expected shared library major versions for FFmpeg era `6`, `7`, or `8`.
+pub fun AbiLayoutForEra(era: I32) -> ?FfmpegAbiLayout {
+	if era == 6 {
+		return .Some(FfmpegAbiLayout{
+			era: 6
+			avformatMajor: 60u32
+			avcodecMajor: 60u32
+			avutilMajor: 58u32
+			swscaleMajor: 7u32
+			swresampleMajor: 4u32
+		})
+	}
+	if era == 7 {
+		return .Some(FfmpegAbiLayout{
+			era: 7
+			avformatMajor: 61u32
+			avcodecMajor: 61u32
+			avutilMajor: 59u32
+			swscaleMajor: 8u32
+			swresampleMajor: 5u32
+		})
+	}
+	if era == 8 {
+		return .Some(FfmpegAbiLayout{
+			era: 8
+			avformatMajor: 62u32
+			avcodecMajor: 62u32
+			avutilMajor: 60u32
+			swscaleMajor: 9u32
+			swresampleMajor: 6u32
+		})
+	}
+	.None
+}
+
+/// Encodes `(major, minor, micro)` using FFmpeg's `AV_VERSION_INT` macro formula.
+@NoGC
+pub fun EncodeFfmpegVersion(major: U32, minor: U32, micro: U32) -> U32 {
+	((major & 0xFFFFu32) << 16) | ((minor & 0xFFu32) << 8) | (micro & 0xFFu32)
+}
+
+/// Extracts the major version from a packed FFmpeg `AV_VERSION_INT`.
+@NoGC
+pub fun DecodeVersionMajor(version: U32) -> U32 {
+	(version >> 16) & 0xFFFFu32
+}
+
+/// Extracts the minor version from a packed FFmpeg `AV_VERSION_INT`.
+@NoGC
+pub fun DecodeVersionMinor(version: U32) -> U32 {
+	(version >> 8) & 0xFFu32
+}
+
+/// Extracts the micro version from a packed FFmpeg `AV_VERSION_INT`.
+@NoGC
+pub fun DecodeVersionMicro(version: U32) -> U32 {
+	version & 0xFFu32
+}
+
+/// Formats a packed FFmpeg version integer as `"major.minor.micro"`.
+pub fun FormatFfmpegVersion(version: U32) -> String {
+	DecodeVersionMajor(version).ToString() + "." + DecodeVersionMinor(version).ToString() +
+		"." + DecodeVersionMicro(version).ToString()
+}
+
+/// Validates that all 5 FFmpeg libraries match a single supported major era (6, 7, or 8).
+/// Rejects unknown versions (e.g. FFmpeg 4/5 or 9+) and mixed-era libraries with `.UnsupportedAbi`.
+pub fun ValidateFfmpegVersions(v: FfmpegVersions) -> I32 ! FfmpegError {
+	let fmtMaj = DecodeVersionMajor(v.avformat)
+	let codMaj = DecodeVersionMajor(v.avcodec)
+	let utlMaj = DecodeVersionMajor(v.avutil)
+	let swsMaj = DecodeVersionMajor(v.swscale)
+	let swrMaj = DecodeVersionMajor(v.swresample)
+
+	var era: I32 = 0
+	if fmtMaj == 60u32 {
+		era = 6
+	} else if fmtMaj == 61u32 {
+		era = 7
+	} else if fmtMaj == 62u32 {
+		era = 8
+	} else {
+		return .Err(FfmpegError.New(
+			.UnsupportedAbi,
+			"unsupported libavformat major version " + fmtMaj.ToString() + " (supported: FFmpeg 6/7/8, majors 60/61/62)"
+		))
+	}
+
+	let expected = match AbiLayoutForEra(era) {
+		.Some(l) => l
+		.None => return .Err(FfmpegError.New(.UnsupportedAbi, "unknown FFmpeg ABI era"))
+	}
+
+	if codMaj != expected.avcodecMajor || utlMaj != expected.avutilMajor ||
+			swsMaj != expected.swscaleMajor || swrMaj != expected.swresampleMajor {
+		return .Err(FfmpegError.New(.UnsupportedAbi, "mixed or unsupported FFmpeg library ABI versions: " + v.ToString() +
+			" (expected FFmpeg " + era.ToString() + ".x)"))
+	}
+	.Ok(era)
+}
+
+// --- FFmpeg FourCC & AVERROR Mapping ---
+
+/// Computes FFmpeg's `MKTAG(a, b, c, d)` unsigned 32-bit value.
+@NoGC
+pub fun MkTag(a: U8, b: U8, c: U8, d: U8) -> U32 {
+	(a as U32) | ((b as U32) << 8) | ((c as U32) << 16) | ((d as U32) << 24)
+}
+
+/// Computes FFmpeg's negative `FFERRTAG(a, b, c, d)` error code.
+@NoGC
+pub fun FfErrTag(a: U8, b: U8, c: U8, d: U8) -> I32 {
+	0 - MkTag(a, b, c, d) as I32
+}
+
+/// Standard `AVERROR_EOF` (`-MKTAG('E','O','F',' ')`).
+pub const AVERROR_EOF: I32 = -541478725
+
+/// Standard `AVERROR_INVALIDDATA` (`-MKTAG('I','N','D','A')`).
+pub const AVERROR_INVALIDDATA: I32 = -1094995529
+
+/// Standard `AVERROR_DECODER_NOT_FOUND` (`-MKTAG(0xF8,'D','E','C')`).
+pub const AVERROR_DECODER_NOT_FOUND: I32 = -1128613112
+
+/// Standard `AVERROR_EXIT` (`-MKTAG('E','X','I','T')`).
+pub const AVERROR_EXIT: I32 = -1414092869
+
+/// Platform-specific `AVERROR(EAGAIN)` values.
+pub const AVERROR_EAGAIN_LINUX: I32 = -11
+pub const AVERROR_EAGAIN_WINDOWS: I32 = -11
+pub const AVERROR_EAGAIN_MACOS: I32 = -35
+
+/// Platform-specific `AVERROR(EINVAL)` value on Linux/Windows/macOS (POSIX 22).
+pub const AVERROR_EINVAL: I32 = -22
+
+/// Platform-specific `AVERROR(ENOMEM)` value on Linux/Windows/macOS (POSIX 12).
+pub const AVERROR_ENOMEM: I32 = -12
+
+/// Returns `AVERROR(EAGAIN)` for the named OS (`"macos"`, `"linux"`, or `"windows"`).
+@NoGC
+pub fun AverrorEagainForOs(osName: String) -> I32 {
+	if osName == "macos" {
+		return AVERROR_EAGAIN_MACOS
+	}
+	AVERROR_EAGAIN_LINUX
+}
+
+/// Returns `AVERROR(EAGAIN)` for the current host OS.
+pub fun AverrorEagain() -> I32 {
+	AverrorEagainForOs(dynload.HostOsName())
+}
+
+/// Maps a negative `AVERROR` integer to `FfmpegErrorKind` for the specified OS name.
+@NoGC
+pub fun MapAvErrorForOs(code: I32, osName: String, fallback: FfmpegErrorKind) -> FfmpegErrorKind {
+	if code == AVERROR_EOF {
+		return .Eof
+	}
+	if code == AverrorEagainForOs(osName) {
+		return .Again
+	}
+	if code == AVERROR_DECODER_NOT_FOUND {
+		return .OpenFailed
+	}
+	if code == AVERROR_EINVAL {
+		return .InvalidArgument
+	}
+	if code == AVERROR_INVALIDDATA {
+		return .DecodeError
+	}
+	fallback
+}
+
+/// Maps a negative `AVERROR` integer to `FfmpegErrorKind` on the current host OS.
+pub fun MapAvError(code: I32, fallback: FfmpegErrorKind) -> FfmpegErrorKind {
+	MapAvErrorForOs(code, dynload.HostOsName(), fallback)
+}
+
+/// Converts a negative FFmpeg return code into a structured `FfmpegError`.
+pub fun AvErrorToFfmpegError(code: I32, context: String, fallback: FfmpegErrorKind) -> FfmpegError {
+	FfmpegError.WithCode(MapAvError(code, fallback), context, code)
+}
+
+// --- Pixel & Sample Format Constants (stable across FFmpeg 6/7/8) ---
+
+pub const AV_PIX_FMT_YUV420P: I32 = 0
+pub const AV_PIX_FMT_RGB24: I32 = 2
+pub const AV_PIX_FMT_BGR24: I32 = 3
+pub const AV_PIX_FMT_GRAY8: I32 = 8
+pub const AV_PIX_FMT_NV12: I32 = 23
+pub const AV_PIX_FMT_NV21: I32 = 24
+pub const AV_PIX_FMT_ARGB: I32 = 25
+pub const AV_PIX_FMT_RGBA: I32 = 26
+pub const AV_PIX_FMT_ABGR: I32 = 27
+pub const AV_PIX_FMT_BGRA: I32 = 28
+
+pub const AV_SAMPLE_FMT_U8: I32 = 0
+pub const AV_SAMPLE_FMT_S16: I32 = 1
+pub const AV_SAMPLE_FMT_S32: I32 = 2
+pub const AV_SAMPLE_FMT_FLT: I32 = 3
+pub const AV_SAMPLE_FMT_DBL: I32 = 4
+pub const AV_SAMPLE_FMT_U8P: I32 = 5
+pub const AV_SAMPLE_FMT_S16P: I32 = 6
+pub const AV_SAMPLE_FMT_S32P: I32 = 7
+pub const AV_SAMPLE_FMT_FLTP: I32 = 8
+pub const AV_SAMPLE_FMT_DBLP: I32 = 9
+pub const AV_SAMPLE_FMT_S64: I32 = 10
+pub const AV_SAMPLE_FMT_S64P: I32 = 11
+
+/// Hard upper bounds guarding against integer overflow and unreasonable allocations.
+pub const MAX_VIDEO_DIMENSION: I64 = 16384
+pub const MIN_AUDIO_RATE: I64 = 1000
+pub const MAX_AUDIO_RATE: I64 = 384000
+pub const MAX_AUDIO_CHANNELS: I64 = 64
+pub const MAX_AUDIO_FRAMES: I64 = 16777216
+
+/// Returns the required byte size for a tightly packed frame buffer of `(width, height, pixFmt)`.
+pub fun EstimateVideoBufferBytes(width: I64, height: I64, pixFmt: I32) -> I64 ! FfmpegError {
+	if width < 1 || width > MAX_VIDEO_DIMENSION || height < 1 || height > MAX_VIDEO_DIMENSION {
+		return .Err(FfmpegError.New(.InvalidArgument, "video dimensions must be within [1, 16384]"))
+	}
+	if pixFmt < 0 {
+		return .Err(FfmpegError.New(.InvalidArgument, "pixel format must be non-negative"))
+	}
+	let pixels = width * height
+	if pixFmt == AV_PIX_FMT_RGBA || pixFmt == AV_PIX_FMT_BGRA || pixFmt == AV_PIX_FMT_ARGB ||
+			pixFmt == AV_PIX_FMT_ABGR {
+		return .Ok(pixels * 4)
+	}
+	if pixFmt == AV_PIX_FMT_RGB24 || pixFmt == AV_PIX_FMT_BGR24 {
+		return .Ok(pixels * 3)
+	}
+	if pixFmt == AV_PIX_FMT_YUV420P || pixFmt == AV_PIX_FMT_NV12 || pixFmt == AV_PIX_FMT_NV21 {
+		let cw = (width + 1) / 2
+		let ch = (height + 1) / 2
+		return .Ok(pixels + 2 * cw * ch)
+	}
+	if pixFmt == AV_PIX_FMT_GRAY8 {
+		return .Ok(pixels)
+	}
+	.Ok(pixels)
+}
+
+/// Validates `SwsScaler` dimensions and pixel formats and returns `(srcMinBytes, dstMinBytes)`.
+pub fun ValidateScaleParams(
+	srcW: I64,
+	srcH: I64,
+	srcFmt: I32,
+	dstW: I64,
+	dstH: I64,
+	dstFmt: I32
+) -> struct(I64, I64) ! FfmpegError {
+	let srcBytes = try EstimateVideoBufferBytes(srcW, srcH, srcFmt)
+	let dstBytes = try EstimateVideoBufferBytes(dstW, dstH, dstFmt)
+	.Ok(.(srcBytes, dstBytes))
+}
+
+/// Returns bytes per sample for an `AVSampleFormat` enum value (`0..=11`).
+pub fun SampleFormatBytes(sampleFmt: I32) -> I64 ! FfmpegError {
+	if sampleFmt == AV_SAMPLE_FMT_U8 || sampleFmt == AV_SAMPLE_FMT_U8P {
+		return .Ok(1)
+	}
+	if sampleFmt == AV_SAMPLE_FMT_S16 || sampleFmt == AV_SAMPLE_FMT_S16P {
+		return .Ok(2)
+	}
+	if sampleFmt == AV_SAMPLE_FMT_S32 || sampleFmt == AV_SAMPLE_FMT_S32P ||
+			sampleFmt == AV_SAMPLE_FMT_FLT || sampleFmt == AV_SAMPLE_FMT_FLTP {
+		return .Ok(4)
+	}
+	if sampleFmt == AV_SAMPLE_FMT_DBL || sampleFmt == AV_SAMPLE_FMT_DBLP ||
+			sampleFmt == AV_SAMPLE_FMT_S64 || sampleFmt == AV_SAMPLE_FMT_S64P {
+		return .Ok(8)
+	}
+	.Err(FfmpegError.New(.InvalidArgument, "unsupported sample format: " + sampleFmt.ToString()))
+}
+
+/// Validates `SwrResampler` parameters and returns `(inBytesPerSample, outBytesPerSample)`.
+pub fun ValidateResampleParams(
+	inRate: I64,
+	inChannels: I64,
+	inFmt: I32,
+	outRate: I64,
+	outChannels: I64,
+	outFmt: I32
+) -> struct(I64, I64) ! FfmpegError {
+	if inRate < MIN_AUDIO_RATE || inRate > MAX_AUDIO_RATE || outRate < MIN_AUDIO_RATE || outRate > MAX_AUDIO_RATE {
+		return .Err(FfmpegError.New(.InvalidArgument, "sample rate must be within [1000, 384000]"))
+	}
+	if inChannels < 1 || inChannels > MAX_AUDIO_CHANNELS || outChannels < 1 || outChannels > MAX_AUDIO_CHANNELS {
+		return .Err(FfmpegError.New(.InvalidArgument, "channel count must be within [1, 64]"))
+	}
+	let inBps = try SampleFormatBytes(inFmt)
+	let outBps = try SampleFormatBytes(outFmt)
+	.Ok(.(inBps, outBps))
+}
+
+/// Computes minimum expected output frames when resampling `inFrames` from `inRate` to `outRate`.
+pub fun EstimateResampledFrames(inFrames: I64, inRate: I64, outRate: I64) -> I64 ! FfmpegError {
+	if inFrames < 0 || inFrames > MAX_AUDIO_FRAMES {
+		return .Err(FfmpegError.New(.InvalidArgument, "input frame count out of bounds"))
+	}
+	if inFrames == 0 {
+		return .Ok(0)
+	}
+	.Ok((inFrames * outRate + inRate - 1) / inRate)
+}
+
+// --- Cross-Platform Shared Library Candidate Resolution ---
+
+/// Identifiers for the 5 FFmpeg runtime shared libraries.
+pub enum FfmpegLibComponent {
+	AvFormat
+	AvCodec
+	AvUtil
+	SwScale
+	SwResample
+}
+
+/// Returns ordered platform default shared library names for FFmpeg 8/7/6 plus unversioned fallback.
+pub fun DefaultLibraryNamesForOs(comp: FfmpegLibComponent, osName: String) -> List[String] {
+	if osName == "windows" {
+		return match comp {
+			.AvFormat => ["avformat-62.dll", "avformat-61.dll", "avformat-60.dll", "avformat.dll"]
+			.AvCodec => ["avcodec-62.dll", "avcodec-61.dll", "avcodec-60.dll", "avcodec.dll"]
+			.AvUtil => ["avutil-60.dll", "avutil-59.dll", "avutil-58.dll", "avutil.dll"]
+			.SwScale => ["swscale-9.dll", "swscale-8.dll", "swscale-7.dll", "swscale.dll"]
+			.SwResample => [
+				"swresample-6.dll", "swresample-5.dll", "swresample-4.dll", "swresample.dll"
+			]
+		}
+	}
+	if osName == "macos" {
+		return match comp {
+			.AvFormat => [
+				"libavformat.62.dylib", "libavformat.61.dylib", "libavformat.60.dylib",
+				"libavformat.dylib"
+			]
+			.AvCodec => [
+				"libavcodec.62.dylib", "libavcodec.61.dylib", "libavcodec.60.dylib",
+				"libavcodec.dylib"
+			]
+			.AvUtil => [
+				"libavutil.60.dylib", "libavutil.59.dylib", "libavutil.58.dylib", "libavutil.dylib"
+			]
+			.SwScale => [
+				"libswscale.9.dylib", "libswscale.8.dylib", "libswscale.7.dylib", "libswscale.dylib"
+			]
+			.SwResample => [
+				"libswresample.6.dylib", "libswresample.5.dylib", "libswresample.4.dylib",
+				"libswresample.dylib"
+			]
+		}
+	}
+	match comp {
+		.AvFormat => [
+			"libavformat.so.62", "libavformat.so.61", "libavformat.so.60", "libavformat.so"
+		]
+		.AvCodec => ["libavcodec.so.62", "libavcodec.so.61", "libavcodec.so.60", "libavcodec.so"]
+		.AvUtil => ["libavutil.so.60", "libavutil.so.59", "libavutil.so.58", "libavutil.so"]
+		.SwScale => ["libswscale.so.9", "libswscale.so.8", "libswscale.so.7", "libswscale.so"]
+		.SwResample => [
+			"libswresample.so.6", "libswresample.so.5", "libswresample.so.4", "libswresample.so"
+		]
+	}
+}
+
+fun AppendUniqueCandidate(out: List[String], item: String) {
+	if item.Len() == 0 {
+		return
+	}
+	for existing in out {
+		if existing == item {
+			return
+		}
+	}
+	out.Push(item)
+}
+
+/// Resolves ordered library candidate paths for `comp` under `osName`.
+/// When `dir` is non-empty, prefixes every default filename with `dir`.
+pub fun ResolveLibraryCandidatesForOs(comp: FfmpegLibComponent, dir: String, osName: String) -> List[String] {
+	let defaults = DefaultLibraryNamesForOs(comp, osName)
+	let out: List[String] = []
+	if dir.Len() > 0 {
+		let base = path.Path.New(dir)
+		for name in defaults {
+			AppendUniqueCandidate(out, base.Join(name).AsString())
+		}
+		return out
+	}
+	for name in defaults {
+		AppendUniqueCandidate(out, name)
+	}
+	out
+}
+
+/// Resolves ordered candidate paths for `comp` on the current host, honoring `LIN_FFMPEG_DIR`
+/// and `FFMPEG_LIB_PATH` when `dir` is empty.
+pub fun ResolveLibraryCandidates(comp: FfmpegLibComponent, dir: String) -> List[String] {
+	let osName = dynload.HostOsName()
+	if dir.Len() > 0 {
+		return ResolveLibraryCandidatesForOs(comp, dir, osName)
+	}
+	let defaults = DefaultLibraryNamesForOs(comp, osName)
+	let out: List[String] = []
+	if let .Some(envDir) = os.LookupEnv("LIN_FFMPEG_DIR") {
+		if envDir.Len() > 0 && !HasNulByte(envDir) {
+			for item in ResolveLibraryCandidatesForOs(comp, envDir, osName) {
+				AppendUniqueCandidate(out, item)
+			}
+		}
+	}
+	if let .Some(envPath) = os.LookupEnv("FFMPEG_LIB_PATH") {
+		if envPath.Len() > 0 && !HasNulByte(envPath) {
+			for item in ResolveLibraryCandidatesForOs(comp, envPath, osName) {
+				AppendUniqueCandidate(out, item)
+			}
+		}
+	}
+	let resolved = dynload.ResolveCandidates("", "", defaults)
+	for item in resolved {
+		AppendUniqueCandidate(out, item)
+	}
+	out
+}
+
+/// Resolves deduplicated candidate lists across all 5 FFmpeg libraries for diagnostics and benchmarks.
+pub fun ResolveAllCandidates(dir: String) -> List[String] {
+	let out: List[String] = []
+	for item in ResolveLibraryCandidates(.AvFormat, dir) {
+		AppendUniqueCandidate(out, item)
+	}
+	for item in ResolveLibraryCandidates(.AvCodec, dir) {
+		AppendUniqueCandidate(out, item)
+	}
+	for item in ResolveLibraryCandidates(.AvUtil, dir) {
+		AppendUniqueCandidate(out, item)
+	}
+	for item in ResolveLibraryCandidates(.SwScale, dir) {
+		AppendUniqueCandidate(out, item)
+	}
+	for item in ResolveLibraryCandidates(.SwResample, dir) {
+		AppendUniqueCandidate(out, item)
+	}
+	out
+}

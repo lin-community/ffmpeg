@@ -1,0 +1,131 @@
+//! Pure-Lin offline mock backend for headless CI, lifecycle leak checks, and benchmarks.
+
+import dynload
+
+/// A synthetic packet emitted by the mock `MediaInput`.
+pub struct MockPacket {
+	pub streamIndex: I32
+	pub pts: I64
+	pub keyframe: Bool
+	pub data: List[U8]
+}
+
+/// Mutable state tracking mock FFmpeg object lifecycles and fault injection flags.
+pub struct MockBackend {
+	pub lock: dynload.LoaderLock
+	pub versions: FfmpegVersions
+	pub hwDecoders: List[String]
+	pub inputPackets: List[MockPacket]
+	pub inputStreamCount: I64
+	pub inputAllocCount: I64
+	pub inputFreeCount: I64
+	pub outputAllocCount: I64
+	pub outputFreeCount: I64
+	pub outputHeaderCount: I64
+	pub outputTrailerCount: I64
+	pub videoDecAllocCount: I64
+	pub videoDecFreeCount: I64
+	pub audioDecAllocCount: I64
+	pub audioDecFreeCount: I64
+	pub swsAllocCount: I64
+	pub swsFreeCount: I64
+	pub swsCallCount: I64
+	pub swrAllocCount: I64
+	pub swrFreeCount: I64
+	pub swrCallCount: I64
+	pub failOpen: Bool
+	pub failDecode: Bool
+	pub failHwAccel: Bool
+}
+
+/// Default mock FFmpeg 7.x versions (matching `avformat=61`, `avcodec=61`, `avutil=59`, `swscale=8`, `swresample=5`).
+pub fun DefaultMockVersions() -> FfmpegVersions {
+	FfmpegVersions{
+		avformat: EncodeFfmpegVersion(61u32, 7u32, 100u32)
+		avcodec: EncodeFfmpegVersion(61u32, 19u32, 100u32)
+		avutil: EncodeFfmpegVersion(59u32, 39u32, 100u32)
+		swscale: EncodeFfmpegVersion(8u32, 3u32, 100u32)
+		swresample: EncodeFfmpegVersion(5u32, 3u32, 100u32)
+	}
+}
+
+/// Creates a fresh mock backend seeded with valid FFmpeg 7.x versions and 2 synthetic packets.
+pub fun NewMockBackend() -> ^MockBackend {
+	let p0Data: List[U8] = [0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x67u8, 0x42u8, 0x00u8, 0x1Eu8]
+	let p1Data: List[U8] = [0xFFu8, 0xF1u8, 0x50u8, 0x80u8, 0x02u8, 0x1Fu8, 0xFCu8, 0x21u8]
+	let packets: List[MockPacket] = [
+		MockPacket{
+			streamIndex: 0
+			pts: 0
+			keyframe: true
+			data: p0Data
+		},
+		MockPacket{
+			streamIndex: 1
+			pts: 1024
+			keyframe: false
+			data: p1Data
+		}
+	]
+	box MockBackend{
+		lock: dynload.LoaderLock.New()
+		versions: DefaultMockVersions()
+		hwDecoders: ["videotoolbox", "vaapi", "cuda"]
+		inputPackets: packets
+		inputStreamCount: 2
+		inputAllocCount: 0
+		inputFreeCount: 0
+		outputAllocCount: 0
+		outputFreeCount: 0
+		outputHeaderCount: 0
+		outputTrailerCount: 0
+		videoDecAllocCount: 0
+		videoDecFreeCount: 0
+		audioDecAllocCount: 0
+		audioDecFreeCount: 0
+		swsAllocCount: 0
+		swsFreeCount: 0
+		swsCallCount: 0
+		swrAllocCount: 0
+		swrFreeCount: 0
+		swrCallCount: 0
+		failOpen: false
+		failDecode: false
+		failHwAccel: false
+	}
+}
+
+/// Returns total active (allocated minus freed) mock objects across all FFmpeg subsystems.
+pub fun MockActiveHandleCount(m: ^MockBackend) -> I64 {
+	m.lock.With(() => {
+		m.inputAllocCount - m.inputFreeCount + (m.outputAllocCount - m.outputFreeCount) +
+			(m.videoDecAllocCount - m.videoDecFreeCount) +
+			(m.audioDecAllocCount - m.audioDecFreeCount) + (m.swsAllocCount - m.swsFreeCount) +
+			(m.swrAllocCount - m.swrFreeCount)
+	})
+}
+
+/// Copies a byte slice into a new `List[U8]`.
+pub fun CopySliceToList(src: Slice[U8]) -> List[U8] {
+	let n = src.Len()
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+/// Copies `min(src.Len(), dst.Len())` bytes from `src` into pre-allocated `dst`.
+pub fun CopySliceIntoList(src: Slice[U8], var dst: List[U8]) -> I64 {
+	let sn = src.Len()
+	let dn = dst.Len()
+	let count = if sn < dn { sn } else { dn }
+	var i: I64 = 0
+	for i < count {
+		dst[i] = src[i]
+		i += 1
+	}
+	count
+}

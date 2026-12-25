@@ -1,0 +1,414 @@
+//! Container demux/mux handles (`MediaInput` and `MediaOutput`) with idempotent `Close`.
+
+import core.ffi
+import dynload
+
+struct MediaInputState {
+	lock: dynload.LoaderLock
+	vtable: ^FfmpegVtable
+	fmtCtx: ?*ffi.CVoid
+	closed: Bool
+	mockCursor: I64
+	streamCount: I64
+}
+
+/// Demuxer handle for reading packets from a media file or stream.
+pub struct MediaInput {
+	state: ^MediaInputState
+}
+
+def MediaInput {
+	/// Opens a media input path using `lib`.
+	pub fun Open(lib: FfmpegLib, path: String) -> MediaInput ! FfmpegError {
+		try ValidateNonEmptyNoNul(path, "input path")
+		let tbl = try ActiveVtable(lib)
+		if tbl.isMock {
+			let mock = match tbl.mock {
+				.Some(m) => m
+				.None => return .Err(FfmpegError.New(.NotLoaded, "mock backend missing"))
+			}
+			mock.lock.Acquire()
+			if mock.failOpen {
+				mock.lock.Release()
+				return .Err(FfmpegError.New(.OpenFailed, "mock open input failed: " + path))
+			}
+			mock.inputAllocCount += 1
+			let sc = mock.inputStreamCount
+			mock.lock.Release()
+			return .Ok(MediaInput{
+				state: box MediaInputState{
+					lock: dynload.LoaderLock.New()
+					vtable: tbl
+					fmtCtx: .None
+					closed: false
+					mockCursor: 0
+					streamCount: sc
+				}
+			})
+		}
+
+		let fnOpen = match tbl.avformatOpenInput {
+			.Some(f) => f
+			.None => return .Err(FfmpegError.New(.SymbolNotFound, "avformat_open_input missing"))
+		}
+		let fnFind = match tbl.avformatFindStreamInfo {
+			.Some(f) => f
+			.None => return .Err(FfmpegError.New(.SymbolNotFound, "avformat_find_stream_info missing"))
+		}
+		let fnClose = match tbl.avformatCloseInput {
+			.Some(f) => f
+			.None => return .Err(FfmpegError.New(.SymbolNotFound, "avformat_close_input missing"))
+		}
+
+		var ctx: ?*ffi.CVoid = .None
+		let openRc = try WithFfmpegCString(path, (cpath) => {
+			// SAFETY: &ctx points to a valid local nullable AVFormatContext*; cpath is NUL-terminated for the call.
+			unsafe {
+				fnOpen.Call(&ctx, cpath, .None, .None)
+			}
+		})
+		if openRc < 0 {
+			return .Err(AvErrorToFfmpegError(openRc, "avformat_open_input failed: " + path, .OpenFailed))
+		}
+		var keepOpen = false
+		defer {
+			if !keepOpen {
+				// SAFETY: ctx was returned by avformat_open_input and is freed exactly once on failure.
+				unsafe {
+					fnClose.Call(&ctx)
+				}
+			}
+		}
+		let rawCtx = match ctx {
+			.Some(p) => p
+			.None => return .Err(FfmpegError.New(.OpenFailed, "avformat_open_input returned NULL context"))
+		}
+		// SAFETY: rawCtx is a valid open AVFormatContext* returned by avformat_open_input.
+		let infoRc = unsafe { fnFind.Call(rawCtx, .None) }
+		if infoRc < 0 {
+			return .Err(AvErrorToFfmpegError(infoRc, "avformat_find_stream_info failed", .OpenFailed))
+		}
+		keepOpen = true
+		.Ok(MediaInput{
+			state: box MediaInputState{
+				lock: dynload.LoaderLock.New()
+				vtable: tbl
+				fmtCtx: .Some(rawCtx)
+				closed: false
+				mockCursor: 0
+				streamCount: 0
+			}
+		})
+	}
+
+	/// Returns the number of streams in the opened container.
+	pub fun StreamCount(self) -> I64 ! FfmpegError {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		if state.closed {
+			return .Err(FfmpegError.New(.Closed, "MediaInput is closed"))
+		}
+		if state.vtable.isMock {
+			return .Ok(state.streamCount)
+		}
+		// Native struct field offsets are intentionally not dereferenced without verified C headers.
+		.Err(FfmpegError.New(
+			.UnsupportedAbi,
+			"native AVFormatContext nb_streams getter requires ABI-verified shim for FFmpeg " + state.vtable.abiEra.ToString()
+		))
+	}
+
+	/// Reads the next packet as `(streamIndex, pts, keyframe, data)`, returning `.Ok(.None)` at EOF.
+	pub fun ReadPacketBytes(var self) -> ?struct(I32, I64, Bool, List[U8]) ! FfmpegError {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		if state.closed {
+			return .Err(FfmpegError.New(.Closed, "MediaInput is closed"))
+		}
+		if state.vtable.isMock {
+			let mock = match state.vtable.mock {
+				.Some(m) => m
+				.None => return .Err(FfmpegError.New(.NotLoaded, "mock backend missing"))
+			}
+			let idx = state.mockCursor
+			mock.lock.Acquire()
+			if idx < 0 || idx >= mock.inputPackets.Len() {
+				mock.lock.Release()
+				return .Ok(.None)
+			}
+			let src = mock.inputPackets[idx]
+			let dataCopy = List[U8].WithCapacity(src.data.Len())
+			for b in src.data {
+				dataCopy.Push(b)
+			}
+			let streamIndex = src.streamIndex
+			let pts = src.pts
+			let keyframe = src.keyframe
+			mock.lock.Release()
+			state.mockCursor = idx + 1
+			return .Ok(.Some(.(streamIndex, pts, keyframe, dataCopy)))
+		}
+		// Native AVPacket field extraction is intentionally gated until verified C getter shims are linked.
+		.Err(FfmpegError.New(
+			.UnsupportedAbi,
+			"native AVPacket field reader requires ABI-verified shim for FFmpeg " + state.vtable.abiEra.ToString()
+		))
+	}
+
+	/// Returns `true` if `Close` has already been called on this handle or any copy.
+	pub fun IsClosed(self) -> Bool {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		state.closed
+	}
+
+	/// Closes the input context idempotently.
+	pub fun Close(var self) {
+		let state = self.state
+		var ctxToFree: ?*ffi.CVoid = .None
+		var shouldFreeMock = false
+		state.lock.Acquire()
+		if !state.closed {
+			state.closed = true
+			ctxToFree = state.fmtCtx
+			state.fmtCtx = .None
+			shouldFreeMock = state.vtable.isMock
+		}
+		state.lock.Release()
+		if shouldFreeMock {
+			if let .Some(m) = state.vtable.mock {
+				m.lock.Acquire()
+				m.inputFreeCount += 1
+				m.lock.Release()
+			}
+			return
+		}
+		if ctxToFree != .None {
+			if let .Some(fnClose) = state.vtable.avformatCloseInput {
+				// SAFETY: ctxToFree was allocated by avformat_open_input and is freed exactly once.
+				unsafe {
+					fnClose.Call(&ctxToFree)
+				}
+			}
+		}
+	}
+}
+
+struct MediaOutputState {
+	lock: dynload.LoaderLock
+	vtable: ^FfmpegVtable
+	fmtCtx: ?*ffi.CVoid
+	headerWritten: Bool
+	trailerWritten: Bool
+	closed: Bool
+}
+
+/// Muxer handle for writing media headers and trailers to an output container.
+pub struct MediaOutput {
+	state: ^MediaOutputState
+}
+
+def MediaOutput {
+	/// Allocates an output context for `path` using container `formatName` (may be empty for auto-detect).
+	pub fun Create(lib: FfmpegLib, path: String, formatName: String) -> MediaOutput ! FfmpegError {
+		try ValidateNonEmptyNoNul(path, "output path")
+		try ValidateOptionalNoNul(formatName, "format name")
+		let tbl = try ActiveVtable(lib)
+		if tbl.isMock {
+			let mock = match tbl.mock {
+				.Some(m) => m
+				.None => return .Err(FfmpegError.New(.NotLoaded, "mock backend missing"))
+			}
+			mock.lock.Acquire()
+			if mock.failOpen {
+				mock.lock.Release()
+				return .Err(FfmpegError.New(.OpenFailed, "mock create output failed: " + path))
+			}
+			mock.outputAllocCount += 1
+			mock.lock.Release()
+			return .Ok(MediaOutput{
+				state: box MediaOutputState{
+					lock: dynload.LoaderLock.New()
+					vtable: tbl
+					fmtCtx: .None
+					headerWritten: false
+					trailerWritten: false
+					closed: false
+				}
+			})
+		}
+
+		let fnAlloc = match tbl.avformatAllocOutputContext2 {
+			.Some(f) => f
+			.None => return .Err(FfmpegError.New(.SymbolNotFound, "avformat_alloc_output_context2 missing"))
+		}
+		var ctx: ?*ffi.CVoid = .None
+		let rc = try WithFfmpegCString(path, (cpath) => {
+			if formatName.Len() == 0 {
+				// SAFETY: &ctx is a valid local slot and cpath is NUL-terminated for the call.
+				return unsafe { fnAlloc.Call(&ctx, .None, .None, cpath) }
+			}
+			match WithFfmpegCString(formatName, (cfmt) => {
+				// SAFETY: &ctx is valid; cfmt and cpath are NUL-terminated for the call.
+				unsafe {
+					fnAlloc.Call(&ctx, .None, .Some(cfmt), cpath)
+				}
+			}) {
+				.Ok(r) => r
+				.Err(_) => AVERROR_EINVAL
+			}
+		})
+		if rc < 0 || ctx == .None {
+			if let .Some(rawCtx) = ctx {
+				if let .Some(fnFree) = tbl.avformatFreeContext {
+					// SAFETY: rawCtx was allocated by avformat_alloc_output_context2 and is freed once on failure.
+					unsafe {
+						fnFree.Call(rawCtx)
+					}
+				}
+			}
+			return .Err(AvErrorToFfmpegError(rc, "avformat_alloc_output_context2 failed: " + path, .OpenFailed))
+		}
+		.Ok(MediaOutput{
+			state: box MediaOutputState{
+				lock: dynload.LoaderLock.New()
+				vtable: tbl
+				fmtCtx: ctx
+				headerWritten: false
+				trailerWritten: false
+				closed: false
+			}
+		})
+	}
+
+	/// Writes the container header (idempotent error guard prevents double writes).
+	pub fun WriteHeader(var self) -> Unit ! FfmpegError {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		if state.closed {
+			return .Err(FfmpegError.New(.Closed, "MediaOutput is closed"))
+		}
+		if state.headerWritten {
+			return .Err(FfmpegError.New(.EncodeError, "container header already written"))
+		}
+		if state.vtable.isMock {
+			if let .Some(m) = state.vtable.mock {
+				m.lock.Acquire()
+				m.outputHeaderCount += 1
+				m.lock.Release()
+			}
+			state.headerWritten = true
+			return .Ok(.())
+		}
+		let rawCtx = match state.fmtCtx {
+			.Some(p) => p
+			.None => return .Err(FfmpegError.New(.Closed, "MediaOutput context is NULL"))
+		}
+		let fnHdr = match state.vtable.avformatWriteHeader {
+			.Some(f) => f
+			.None => return .Err(FfmpegError.New(.SymbolNotFound, "avformat_write_header missing"))
+		}
+		// SAFETY: rawCtx is a live AVFormatContext* owned by this MediaOutput.
+		let rc = unsafe { fnHdr.Call(rawCtx, .None) }
+		if rc < 0 {
+			return .Err(AvErrorToFfmpegError(rc, "avformat_write_header failed", .EncodeError))
+		}
+		state.headerWritten = true
+		.Ok(.())
+	}
+
+	/// Writes the container trailer after `WriteHeader` has succeeded.
+	pub fun WriteTrailer(var self) -> Unit ! FfmpegError {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		if state.closed {
+			return .Err(FfmpegError.New(.Closed, "MediaOutput is closed"))
+		}
+		if !state.headerWritten {
+			return .Err(FfmpegError.New(.EncodeError, "WriteHeader must succeed before WriteTrailer"))
+		}
+		if state.trailerWritten {
+			return .Err(FfmpegError.New(.EncodeError, "container trailer already written"))
+		}
+		if state.vtable.isMock {
+			if let .Some(m) = state.vtable.mock {
+				m.lock.Acquire()
+				m.outputTrailerCount += 1
+				m.lock.Release()
+			}
+			state.trailerWritten = true
+			return .Ok(.())
+		}
+		let rawCtx = match state.fmtCtx {
+			.Some(p) => p
+			.None => return .Err(FfmpegError.New(.Closed, "MediaOutput context is NULL"))
+		}
+		let fnTrl = match state.vtable.avWriteTrailer {
+			.Some(f) => f
+			.None => return .Err(FfmpegError.New(.SymbolNotFound, "av_write_trailer missing"))
+		}
+		// SAFETY: rawCtx is a live AVFormatContext* with its header already written.
+		let rc = unsafe { fnTrl.Call(rawCtx) }
+		if rc < 0 {
+			return .Err(AvErrorToFfmpegError(rc, "av_write_trailer failed", .EncodeError))
+		}
+		state.trailerWritten = true
+		.Ok(.())
+	}
+
+	/// Returns `true` if `Close` has already been called on this handle or any copy.
+	pub fun IsClosed(self) -> Bool {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		state.closed
+	}
+
+	/// Closes and frees the output context idempotently.
+	pub fun Close(var self) {
+		let state = self.state
+		var ctxToFree: ?*ffi.CVoid = .None
+		var shouldFreeMock = false
+		state.lock.Acquire()
+		if !state.closed {
+			state.closed = true
+			ctxToFree = state.fmtCtx
+			state.fmtCtx = .None
+			shouldFreeMock = state.vtable.isMock
+		}
+		state.lock.Release()
+		if shouldFreeMock {
+			if let .Some(m) = state.vtable.mock {
+				m.lock.Acquire()
+				m.outputFreeCount += 1
+				m.lock.Release()
+			}
+			return
+		}
+		if let .Some(rawCtx) = ctxToFree {
+			if let .Some(fnFree) = state.vtable.avformatFreeContext {
+				// SAFETY: rawCtx was allocated by avformat_alloc_output_context2 and is freed exactly once.
+				unsafe {
+					fnFree.Call(rawCtx)
+				}
+			}
+		}
+	}
+}

@@ -1,0 +1,456 @@
+//! Video and audio decoder wrappers (`VideoDecoder` and `AudioDecoder`) with strict idempotent `Close`.
+
+import core.ffi
+import dynload
+
+struct DecoderState {
+	lock: dynload.LoaderLock
+	vtable: ^FfmpegVtable
+	isVideo: Bool
+	codecCtx: ?*ffi.CVoid
+	framePtr: ?*ffi.CVoid
+	packetPtr: ?*ffi.CVoid
+	closed: Bool
+	flushed: Bool
+	mockQueue: List[FfmpegFrame]
+	mockHead: I64
+}
+
+fun FreeNativeDecoder(tbl: ^FfmpegVtable, framePtr: ?*ffi.CVoid, packetPtr: ?*ffi.CVoid, codecCtx: ?*ffi.CVoid) {
+	// Release in reverse allocation order: frame -> packet -> codec context.
+	if framePtr != .None {
+		if let .Some(fnFreeFrame) = tbl.avFrameFree {
+			var f = framePtr
+			// SAFETY: f was allocated by av_frame_alloc and is freed exactly once.
+			unsafe {
+				fnFreeFrame.Call(&f)
+			}
+		}
+	}
+	if packetPtr != .None {
+		if let .Some(fnFreePkt) = tbl.avPacketFree {
+			var p = packetPtr
+			// SAFETY: p was allocated by av_packet_alloc and is freed exactly once.
+			unsafe {
+				fnFreePkt.Call(&p)
+			}
+		}
+	}
+	if codecCtx != .None {
+		if let .Some(fnFreeCtx) = tbl.avcodecFreeContext {
+			var c = codecCtx
+			// SAFETY: c was allocated by avcodec_alloc_context3 and is freed exactly once.
+			unsafe {
+				fnFreeCtx.Call(&c)
+			}
+		}
+	}
+}
+
+fun OpenNativeDecoder(tbl: ^FfmpegVtable, isVideo: Bool, codecId: I32, hwDevice: String) -> DecoderState ! FfmpegError {
+	if codecId <= 0 {
+		return .Err(FfmpegError.New(.InvalidArgument, "codecId must be positive"))
+	}
+	try ValidateOptionalNoNul(hwDevice, "hwDevice")
+	if hwDevice.Len() > 0 {
+		let fnFindHw = match tbl.avHwdeviceFindTypeByName {
+			.Some(f) => f
+			.None => return .Err(FfmpegError.New(.SymbolNotFound, "av_hwdevice_find_type_by_name missing"))
+		}
+		let hwType = try WithFfmpegCString(hwDevice, (cname) => {
+			// SAFETY: cname is NUL-terminated for the duration of av_hwdevice_find_type_by_name.
+			unsafe {
+				fnFindHw.Call(cname)
+			}
+		})
+		if hwType == 0 {
+			return .Err(FfmpegError.New(.HwAccelUnavailable, "unknown hardware device type: " + hwDevice))
+		}
+	}
+
+	let fnFind = match tbl.avcodecFindDecoder {
+		.Some(f) => f
+		.None => return .Err(FfmpegError.New(.SymbolNotFound, "avcodec_find_decoder missing"))
+	}
+	let fnAllocCtx = match tbl.avcodecAllocContext3 {
+		.Some(f) => f
+		.None => return .Err(FfmpegError.New(.SymbolNotFound, "avcodec_alloc_context3 missing"))
+	}
+	let fnOpen = match tbl.avcodecOpen2 {
+		.Some(f) => f
+		.None => return .Err(FfmpegError.New(.SymbolNotFound, "avcodec_open2 missing"))
+	}
+	let fnAllocFrame = match tbl.avFrameAlloc {
+		.Some(f) => f
+		.None => return .Err(FfmpegError.New(.SymbolNotFound, "av_frame_alloc missing"))
+	}
+	let fnAllocPkt = match tbl.avPacketAlloc {
+		.Some(f) => f
+		.None => return .Err(FfmpegError.New(.SymbolNotFound, "av_packet_alloc missing"))
+	}
+
+	// SAFETY: avcodec_find_decoder takes an AVCodecID integer and returns a static codec descriptor or NULL.
+	let codec = match unsafe { fnFind.Call(codecId) } {
+		.Some(c) => c
+		.None => return .Err(FfmpegError.New(.OpenFailed, "decoder not found for codecId=" + codecId.ToString()))
+	}
+	// SAFETY: codec is a valid non-NULL AVCodec*.
+	let ctx = match unsafe { fnAllocCtx.Call(.Some(codec)) } {
+		.Some(c) => c
+		.None => return .Err(FfmpegError.New(.OpenFailed, "avcodec_alloc_context3 failed"))
+	}
+	var keepOpen = false
+	var frmOpt: ?*ffi.CVoid = .None
+	var pktOpt: ?*ffi.CVoid = .None
+	defer {
+		if !keepOpen {
+			FreeNativeDecoder(tbl, frmOpt, pktOpt, .Some(ctx))
+		}
+	}
+	// SAFETY: ctx and codec are valid non-NULL pointers; options dict is NULL.
+	let openRc = unsafe { fnOpen.Call(ctx, codec, .None) }
+	if openRc < 0 {
+		return .Err(AvErrorToFfmpegError(openRc, "avcodec_open2 failed", .OpenFailed))
+	}
+	// SAFETY: av_frame_alloc takes no arguments and returns a heap-allocated AVFrame* or NULL.
+	frmOpt = unsafe { fnAllocFrame.Call() }
+	if frmOpt == .None {
+		return .Err(FfmpegError.New(.OpenFailed, "av_frame_alloc failed"))
+	}
+	// SAFETY: av_packet_alloc takes no arguments and returns a heap-allocated AVPacket* or NULL.
+	pktOpt = unsafe { fnAllocPkt.Call() }
+	if pktOpt == .None {
+		return .Err(FfmpegError.New(.OpenFailed, "av_packet_alloc failed"))
+	}
+	keepOpen = true
+	.Ok(DecoderState{
+		lock: dynload.LoaderLock.New()
+		vtable: tbl
+		isVideo: isVideo
+		codecCtx: .Some(ctx)
+		framePtr: frmOpt
+		packetPtr: pktOpt
+		closed: false
+		flushed: false
+		mockQueue: []
+		mockHead: 0
+	})
+}
+
+fun SendPacketState(state: ^DecoderState, data: Slice[U8], pts: I64, dts: I64) -> Unit ! FfmpegError {
+	_ = dts
+	state.lock.Acquire()
+	defer {
+		state.lock.Release()
+	}
+	if state.closed {
+		return .Err(FfmpegError.New(.Closed, "decoder is closed"))
+	}
+	if state.vtable.isMock {
+		let mock = match state.vtable.mock {
+			.Some(m) => m
+			.None => return .Err(FfmpegError.New(.NotLoaded, "mock backend missing"))
+		}
+		mock.lock.Acquire()
+		let fail = mock.failDecode
+		mock.lock.Release()
+		if fail {
+			return .Err(FfmpegError.WithCode(.DecodeError, "mock decode error", AVERROR_INVALIDDATA))
+		}
+		let payload = CopySliceToList(data)
+		let frame = if state.isVideo {
+			FfmpegFrame{
+				width: 16
+				height: 16
+				pixelFormat: AV_PIX_FMT_RGBA
+				sampleRate: 0
+				channels: 0
+				nbSamples: 0
+				pts: pts
+				data: payload
+				linesize: [64]
+			}
+		} else {
+			let samples = if payload.Len() >= 4 {
+				payload.Len() / 4
+			} else {
+				1
+			}
+			FfmpegFrame{
+				width: 0
+				height: 0
+				pixelFormat: -1
+				sampleRate: 48000
+				channels: 2
+				nbSamples: samples
+				pts: pts
+				data: payload
+				linesize: [payload.Len()]
+			}
+		}
+		state.flushed = false
+		state.mockQueue.Push(frame)
+		return .Ok(.())
+	}
+	// Native AVPacket field writes are gated until ABI-verified C getter/setter shims are linked.
+	.Err(FfmpegError.New(
+		.UnsupportedAbi,
+		"native avcodec_send_packet requires ABI-verified AVPacket shim for FFmpeg " + state.vtable.abiEra.ToString()
+	))
+}
+
+fun ReceiveFrameState(state: ^DecoderState) -> ?FfmpegFrame ! FfmpegError {
+	state.lock.Acquire()
+	defer {
+		state.lock.Release()
+	}
+	if state.closed {
+		return .Err(FfmpegError.New(.Closed, "decoder is closed"))
+	}
+	if state.vtable.isMock {
+		if state.mockHead < state.mockQueue.Len() {
+			let frame = state.mockQueue[state.mockHead]
+			state.mockHead += 1
+			if state.mockHead >= state.mockQueue.Len() {
+				state.mockQueue.Clear()
+				state.mockHead = 0
+			}
+			return .Ok(.Some(frame))
+		}
+		if state.flushed {
+			return .Ok(.None)
+		}
+		return .Err(FfmpegError.WithCode(.Again, "decoder needs more input", AverrorEagain()))
+	}
+	.Err(FfmpegError.New(
+		.UnsupportedAbi,
+		"native avcodec_receive_frame requires ABI-verified AVFrame shim for FFmpeg " + state.vtable.abiEra.ToString()
+	))
+}
+
+fun FlushState(state: ^DecoderState) -> Unit ! FfmpegError {
+	state.lock.Acquire()
+	defer {
+		state.lock.Release()
+	}
+	if state.closed {
+		return .Err(FfmpegError.New(.Closed, "decoder is closed"))
+	}
+	if state.vtable.isMock {
+		state.flushed = true
+		return .Ok(.())
+	}
+	let rawCtx = match state.codecCtx {
+		.Some(c) => c
+		.None => return .Err(FfmpegError.New(.Closed, "decoder codec context is NULL"))
+	}
+	let fnFlush = match state.vtable.avcodecFlushBuffers {
+		.Some(f) => f
+		.None => return .Err(FfmpegError.New(.SymbolNotFound, "avcodec_flush_buffers missing"))
+	}
+	// SAFETY: rawCtx is a live AVCodecContext* owned by this decoder.
+	unsafe {
+		fnFlush.Call(rawCtx)
+	}
+	state.flushed = true
+	.Ok(.())
+}
+
+fun CloseState(state: ^DecoderState) {
+	var framePtr: ?*ffi.CVoid = .None
+	var packetPtr: ?*ffi.CVoid = .None
+	var codecCtx: ?*ffi.CVoid = .None
+	var shouldFreeMock = false
+	let isVideo = state.isVideo
+	state.lock.Acquire()
+	if !state.closed {
+		state.closed = true
+		framePtr = state.framePtr
+		packetPtr = state.packetPtr
+		codecCtx = state.codecCtx
+		state.framePtr = .None
+		state.packetPtr = .None
+		state.codecCtx = .None
+		state.mockQueue.Clear()
+		state.mockHead = 0
+		shouldFreeMock = state.vtable.isMock
+	}
+	state.lock.Release()
+	if shouldFreeMock {
+		if let .Some(m) = state.vtable.mock {
+			m.lock.Acquire()
+			if isVideo {
+				m.videoDecFreeCount += 1
+			} else {
+				m.audioDecFreeCount += 1
+			}
+			m.lock.Release()
+		}
+		return
+	}
+	FreeNativeDecoder(state.vtable, framePtr, packetPtr, codecCtx)
+}
+
+/// Video decoder handle wrapping `AVCodecContext`, `AVFrame`, and `AVPacket`.
+pub struct VideoDecoder {
+	state: ^DecoderState
+}
+
+def VideoDecoder {
+	/// Opens a video decoder by FFmpeg `AVCodecID` with an optional hardware device type name (`""` for software).
+	pub fun OpenById(lib: FfmpegLib, codecId: I32, hwDevice: String) -> VideoDecoder ! FfmpegError {
+		if codecId <= 0 {
+			return .Err(FfmpegError.New(.InvalidArgument, "codecId must be positive"))
+		}
+		try ValidateOptionalNoNul(hwDevice, "hwDevice")
+		let tbl = try ActiveVtable(lib)
+		if tbl.isMock {
+			let mock = match tbl.mock {
+				.Some(m) => m
+				.None => return .Err(FfmpegError.New(.NotLoaded, "mock backend missing"))
+			}
+			mock.lock.Acquire()
+			if hwDevice.Len() > 0 {
+				var found = false
+				for name in mock.hwDecoders {
+					if name == hwDevice {
+						found = true
+						break
+					}
+				}
+				if mock.failHwAccel || !found {
+					mock.lock.Release()
+					return .Err(FfmpegError.New(.HwAccelUnavailable, "hardware device unavailable: " + hwDevice))
+				}
+			}
+			if mock.failOpen {
+				mock.lock.Release()
+				return .Err(FfmpegError.New(.OpenFailed, "mock video decoder open failed"))
+			}
+			mock.videoDecAllocCount += 1
+			mock.lock.Release()
+			return .Ok(VideoDecoder{
+				state: box DecoderState{
+					lock: dynload.LoaderLock.New()
+					vtable: tbl
+					isVideo: true
+					codecCtx: .None
+					framePtr: .None
+					packetPtr: .None
+					closed: false
+					flushed: false
+					mockQueue: []
+					mockHead: 0
+				}
+			})
+		}
+		let st = try OpenNativeDecoder(tbl, true, codecId, hwDevice)
+		.Ok(VideoDecoder{ state: box st })
+	}
+
+	/// Feeds an encoded video packet into the decoder.
+	pub fun SendPacket(var self, data: Slice[U8], pts: I64, dts: I64) -> Unit ! FfmpegError {
+		SendPacketState(self.state, data, pts, dts)
+	}
+
+	/// Pulls the next decoded video frame, returning `.Err(.Again)` when more input is required
+	/// and `.Ok(.None)` after `Flush` drains the decoder.
+	pub fun ReceiveFrame(var self) -> ?FfmpegFrame ! FfmpegError {
+		ReceiveFrameState(self.state)
+	}
+
+	/// Marks the decoder for draining / resets buffered decoder state.
+	pub fun Flush(var self) -> Unit ! FfmpegError {
+		FlushState(self.state)
+	}
+
+	/// Returns `true` if `Close` has already been called.
+	pub fun IsClosed(self) -> Bool {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		state.closed
+	}
+
+	/// Releases all decoder resources idempotently.
+	pub fun Close(var self) {
+		CloseState(self.state)
+	}
+}
+
+/// Audio decoder handle wrapping `AVCodecContext`, `AVFrame`, and `AVPacket`.
+pub struct AudioDecoder {
+	state: ^DecoderState
+}
+
+def AudioDecoder {
+	/// Opens an audio decoder by FFmpeg `AVCodecID`.
+	pub fun OpenById(lib: FfmpegLib, codecId: I32) -> AudioDecoder ! FfmpegError {
+		if codecId <= 0 {
+			return .Err(FfmpegError.New(.InvalidArgument, "codecId must be positive"))
+		}
+		let tbl = try ActiveVtable(lib)
+		if tbl.isMock {
+			let mock = match tbl.mock {
+				.Some(m) => m
+				.None => return .Err(FfmpegError.New(.NotLoaded, "mock backend missing"))
+			}
+			mock.lock.Acquire()
+			if mock.failOpen {
+				mock.lock.Release()
+				return .Err(FfmpegError.New(.OpenFailed, "mock audio decoder open failed"))
+			}
+			mock.audioDecAllocCount += 1
+			mock.lock.Release()
+			return .Ok(AudioDecoder{
+				state: box DecoderState{
+					lock: dynload.LoaderLock.New()
+					vtable: tbl
+					isVideo: false
+					codecCtx: .None
+					framePtr: .None
+					packetPtr: .None
+					closed: false
+					flushed: false
+					mockQueue: []
+					mockHead: 0
+				}
+			})
+		}
+		let st = try OpenNativeDecoder(tbl, false, codecId, "")
+		.Ok(AudioDecoder{ state: box st })
+	}
+
+	/// Feeds an encoded audio packet into the decoder.
+	pub fun SendPacket(var self, data: Slice[U8], pts: I64, dts: I64) -> Unit ! FfmpegError {
+		SendPacketState(self.state, data, pts, dts)
+	}
+
+	/// Pulls the next decoded audio frame, returning `.Err(.Again)` when more input is required
+	/// and `.Ok(.None)` after `Flush` drains the decoder.
+	pub fun ReceiveFrame(var self) -> ?FfmpegFrame ! FfmpegError {
+		ReceiveFrameState(self.state)
+	}
+
+	/// Marks the decoder for draining / resets buffered decoder state.
+	pub fun Flush(var self) -> Unit ! FfmpegError {
+		FlushState(self.state)
+	}
+
+	/// Returns `true` if `Close` has already been called.
+	pub fun IsClosed(self) -> Bool {
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		state.closed
+	}
+
+	/// Releases all decoder resources idempotently.
+	pub fun Close(var self) {
+		CloseState(self.state)
+	}
+}

@@ -1,0 +1,11 @@
+[package]
+name = "ffmpeg"
+version = "0.1.0"
+lin = ">=0.21.3"
+entry = "src"
+description = "Cross-platform dynamic FFI bindings for FFmpeg 6/7/8 (libavformat, libavcodec, libavutil, libswscale, libswresample) via dynload, with an offline mock backend for headless CI."
+description_zh = "基于 dynload 动态加载的跨平台 FFmpeg 6/7/8（libavformat、libavcodec、libavutil、libswscale、libswresample）绑定库，内置无头 CI 离线 Mock 后端。"
+license = "Apache-2.0"
+
+[dependencies]
+"lin-community/dynload" = ">=0.1.4"

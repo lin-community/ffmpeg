@@ -1,0 +1,707 @@
+//! Layer 1-3 unit, adversarial, differential, stress, and `--race` tests for `ffmpeg`.
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun ExpectErrorKind(t: ^testing.Test, res: FfmpegError, expected: FfmpegErrorKind, label: String) {
+	if res.kind != expected {
+		t.Fail(label + ": expected " + expected.ToString() + ", got " + res.ToString())
+	}
+}
+
+// Placed first per C19 so concurrent `--race` execution runs with a clean epoch state.
+@Test
+fun TestConcurrentMockDecoderAndScalerRace(t: ^testing.Test) {
+	let mock = NewMockBackend()
+	let lib = match NewMockLib(mock) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("NewMockLib failed: " + e.ToString())
+			return
+		}
+	}
+	let tasks: List[Task[I64]] = []
+	var w: I64 = 0
+	for w < 8 {
+		let wid = w
+		let fut = spawn {
+			var okCount: I64 = 0
+			var iter: I64 = 0
+			let src: List[U8] = [0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8, 0x08u8]
+			var dst: List[U8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+			for iter < 250 {
+				var decOk = false
+				match VideoDecoder.OpenById(lib, 27, "videotoolbox") {
+					.Ok(dec) => {
+						var d = dec
+						match d.SendPacket(src.AsSlice(), iter + wid, iter) {
+							.Ok(_) => {
+								match d.ReceiveFrame() {
+									.Ok(optFrame) => {
+										if let .Some(f) = optFrame {
+											if f.IsVideo() && f.pts == iter + wid && f.data.Len() == 8 {
+												decOk = true
+											}
+										}
+									}
+									.Err(_) => {}
+								}
+							}
+							.Err(_) => {}
+						}
+						d.Close()
+						d.Close()
+					}
+					.Err(_) => {}
+				}
+				var swsOk = false
+				match SwsScaler.New(lib, 2, 1, AV_PIX_FMT_RGBA, 2, 1, AV_PIX_FMT_RGBA) {
+					.Ok(sws) => {
+						var s = sws
+						match s.ScaleInto(src.AsSlice(), var dst) {
+							.Ok(_) => {
+								if dst[0] == 0x01u8 && dst[7] == 0x08u8 {
+									swsOk = true
+								}
+							}
+							.Err(_) => {}
+						}
+						s.Close()
+						s.Close()
+					}
+					.Err(_) => {}
+				}
+				if decOk && swsOk {
+					okCount += 1
+				}
+				iter += 1
+			}
+			okCount
+		}
+		tasks.Push(fut)
+		w += 1
+	}
+	var total: I64 = 0
+	for fut in tasks {
+		total += fut.Join()
+	}
+	t.Equal(total, 8 * 250)
+	t.Equal(MockActiveHandleCount(mock), 0)
+}
+
+@Test
+fun TestAbiVersionValidationEras(t: ^testing.Test) {
+	// FFmpeg 6.x
+	let v6 = FfmpegVersions{
+		avformat: EncodeFfmpegVersion(60u32, 3u32, 100u32)
+		avcodec: EncodeFfmpegVersion(60u32, 3u32, 100u32)
+		avutil: EncodeFfmpegVersion(58u32, 2u32, 100u32)
+		swscale: EncodeFfmpegVersion(7u32, 1u32, 100u32)
+		swresample: EncodeFfmpegVersion(4u32, 10u32, 100u32)
+	}
+	match ValidateFfmpegVersions(v6) {
+		.Ok(era) => t.Equal(era, 6)
+		.Err(e) => t.Fail("FFmpeg 6 rejected: " + e.ToString())
+	}
+	t.Equal(v6.AvFormatMajor(), 60u32)
+	t.Equal(v6.AvCodecMajor(), 60u32)
+	t.Equal(v6.AvUtilMajor(), 58u32)
+	t.Equal(v6.SwScaleMajor(), 7u32)
+	t.Equal(v6.SwResampleMajor(), 4u32)
+
+	// FFmpeg 7.x
+	let v7 = DefaultMockVersions()
+	match ValidateFfmpegVersions(v7) {
+		.Ok(era) => t.Equal(era, 7)
+		.Err(e) => t.Fail("FFmpeg 7 rejected: " + e.ToString())
+	}
+
+	// FFmpeg 8.x
+	let v8 = FfmpegVersions{
+		avformat: EncodeFfmpegVersion(62u32, 1u32, 0u32)
+		avcodec: EncodeFfmpegVersion(62u32, 2u32, 1u32)
+		avutil: EncodeFfmpegVersion(60u32, 0u32, 100u32)
+		swscale: EncodeFfmpegVersion(9u32, 0u32, 100u32)
+		swresample: EncodeFfmpegVersion(6u32, 0u32, 100u32)
+	}
+	match ValidateFfmpegVersions(v8) {
+		.Ok(era) => t.Equal(era, 8)
+		.Err(e) => t.Fail("FFmpeg 8 rejected: " + e.ToString())
+	}
+
+	// Unsupported FFmpeg 5.x and 9.x
+	let v5 = FfmpegVersions{
+		avformat: EncodeFfmpegVersion(59u32, 27u32, 100u32)
+		avcodec: EncodeFfmpegVersion(59u32, 37u32, 100u32)
+		avutil: EncodeFfmpegVersion(57u32, 28u32, 100u32)
+		swscale: EncodeFfmpegVersion(6u32, 7u32, 100u32)
+		swresample: EncodeFfmpegVersion(4u32, 7u32, 100u32)
+	}
+	match ValidateFfmpegVersions(v5) {
+		.Ok(_) => t.Fail("expected UnsupportedAbi for FFmpeg 5")
+		.Err(e) => ExpectErrorKind(t, e, .UnsupportedAbi, "FFmpeg 5")
+	}
+
+	let v9 = FfmpegVersions{
+		avformat: EncodeFfmpegVersion(63u32, 0u32, 0u32)
+		avcodec: EncodeFfmpegVersion(63u32, 0u32, 0u32)
+		avutil: EncodeFfmpegVersion(61u32, 0u32, 0u32)
+		swscale: EncodeFfmpegVersion(10u32, 0u32, 0u32)
+		swresample: EncodeFfmpegVersion(7u32, 0u32, 0u32)
+	}
+	match ValidateFfmpegVersions(v9) {
+		.Ok(_) => t.Fail("expected UnsupportedAbi for FFmpeg 9")
+		.Err(e) => ExpectErrorKind(t, e, .UnsupportedAbi, "FFmpeg 9")
+	}
+
+	// Mixed era (avformat 60 + avcodec 61)
+	let mixed = FfmpegVersions{
+		avformat: EncodeFfmpegVersion(60u32, 3u32, 100u32)
+		avcodec: EncodeFfmpegVersion(61u32, 19u32, 100u32)
+		avutil: EncodeFfmpegVersion(58u32, 2u32, 100u32)
+		swscale: EncodeFfmpegVersion(7u32, 1u32, 100u32)
+		swresample: EncodeFfmpegVersion(4u32, 10u32, 100u32)
+	}
+	match ValidateFfmpegVersions(mixed) {
+		.Ok(_) => t.Fail("expected UnsupportedAbi for mixed era")
+		.Err(e) => ExpectErrorKind(t, e, .UnsupportedAbi, "mixed era")
+	}
+
+	// Mock lib creation also enforces ABI check
+	let badMock = NewMockBackend()
+	badMock.versions = mixed
+	match NewMockLib(badMock) {
+		.Ok(_) => t.Fail("expected NewMockLib to reject mixed era")
+		.Err(e) => ExpectErrorKind(t, e, .UnsupportedAbi, "NewMockLib mixed")
+	}
+}
+
+@Test
+fun TestDifferentialVersionAndAvErrorMapping(t: ^testing.Test) {
+	// Differential round-trip across 240 (major, minor, micro) combinations.
+	var maj: U32 = 57u32
+	for maj <= 64u32 {
+		var min: U32 = 0u32
+		for min <= 50u32 {
+			var mic: U32 = 0u32
+			for mic <= 250u32 {
+				let packed = EncodeFfmpegVersion(maj, min, mic)
+				t.Equal(DecodeVersionMajor(packed), maj)
+				t.Equal(DecodeVersionMinor(packed), min)
+				t.Equal(DecodeVersionMicro(packed), mic)
+				mic += 50u32
+			}
+			min += 10u32
+		}
+		maj += 1u32
+	}
+
+	// Verify exact FFERRTAG constants match computed macros.
+	t.Equal(AVERROR_EOF, FfErrTag(b'E', b'O', b'F', b' '))
+	t.Equal(AVERROR_INVALIDDATA, FfErrTag(b'I', b'N', b'D', b'A'))
+	t.Equal(AVERROR_DECODER_NOT_FOUND, FfErrTag(0xF8u8, b'D', b'E', b'C'))
+	t.Equal(AVERROR_EXIT, FfErrTag(b'E', b'X', b'I', b'T'))
+
+	// Platform-specific EAGAIN and generic AVERROR mapping.
+	t.Equal(MapAvErrorForOs(AVERROR_EOF, "linux", .DecodeError), FfmpegErrorKind.Eof)
+	t.Equal(MapAvErrorForOs(AVERROR_EOF, "macos", .DecodeError), FfmpegErrorKind.Eof)
+	t.Equal(MapAvErrorForOs(AVERROR_EOF, "windows", .DecodeError), FfmpegErrorKind.Eof)
+	t.Equal(MapAvErrorForOs(-11, "linux", .DecodeError), FfmpegErrorKind.Again)
+	t.Equal(MapAvErrorForOs(-11, "windows", .DecodeError), FfmpegErrorKind.Again)
+	t.Equal(MapAvErrorForOs(-35, "macos", .DecodeError), FfmpegErrorKind.Again)
+	t.Equal(MapAvErrorForOs(-35, "linux", .DecodeError), FfmpegErrorKind.DecodeError)
+	t.Equal(MapAvErrorForOs(AVERROR_INVALIDDATA, "linux", .OpenFailed), FfmpegErrorKind.DecodeError)
+	t.Equal(MapAvErrorForOs(AVERROR_DECODER_NOT_FOUND, "linux", .DecodeError), FfmpegErrorKind.OpenFailed)
+	t.Equal(MapAvErrorForOs(AVERROR_EINVAL, "linux", .DecodeError), FfmpegErrorKind.InvalidArgument)
+}
+
+@Test
+fun TestMockLifecycleAndStateMachines(t: ^testing.Test) {
+	let mock = NewMockBackend()
+	let lib = match NewMockLib(mock) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("NewMockLib failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(lib.IsLoaded())
+	t.Equal(lib.RetiredCount(), 0)
+	match lib.Versions() {
+		.Ok(vs) => t.Equal(vs.AvFormatMajor(), 61u32)
+		.Err(e) => t.Fail("Versions failed: " + e.ToString())
+	}
+	match lib.ProbeHwDecoders() {
+		.Ok(devs) => {
+			t.Equal(devs.Len(), 3)
+			t.Equal(devs[0], "videotoolbox")
+		}
+		.Err(e) => t.Fail("ProbeHwDecoders failed: " + e.ToString())
+	}
+
+	// MediaInput lifecycle + packet reading + EOF + idempotent double Close
+	var input = match MediaInput.Open(lib, "sample.mp4") {
+		.Ok(inp) => inp
+		.Err(e) => {
+			t.Fail("MediaInput.Open failed: " + e.ToString())
+			return
+		}
+	}
+	match input.StreamCount() {
+		.Ok(sc) => t.Equal(sc, 2)
+		.Err(e) => t.Fail("StreamCount failed: " + e.ToString())
+	}
+	match input.ReadPacketBytes() {
+		.Ok(opt) => {
+			match opt {
+				.Some(pkt) => {
+					t.Equal(pkt.0, 0)
+					t.Equal(pkt.1, 0)
+					t.Assert(pkt.2)
+					t.Equal(pkt.3.Len(), 8)
+				}
+				.None => t.Fail("expected first packet")
+			}
+		}
+		.Err(e) => t.Fail("ReadPacketBytes 1 failed: " + e.ToString())
+	}
+	match input.ReadPacketBytes() {
+		.Ok(opt) => {
+			match opt {
+				.Some(pkt) => {
+					t.Equal(pkt.0, 1)
+					t.Equal(pkt.1, 1024)
+					t.Assert(!pkt.2)
+				}
+				.None => t.Fail("expected second packet")
+			}
+		}
+		.Err(e) => t.Fail("ReadPacketBytes 2 failed: " + e.ToString())
+	}
+	match input.ReadPacketBytes() {
+		.Ok(opt) => {
+			if opt != .None {
+				t.Fail("expected EOF .None")
+			}
+		}
+		.Err(e) => t.Fail("ReadPacketBytes EOF failed: " + e.ToString())
+	}
+	input.Close()
+	input.Close()
+	t.Assert(input.IsClosed())
+	t.Equal(mock.inputAllocCount, 1)
+	t.Equal(mock.inputFreeCount, 1)
+
+	// MediaOutput header/trailer state machine
+	var out = match MediaOutput.Create(lib, "out.mp4", "mp4") {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("MediaOutput.Create failed: " + e.ToString())
+			return
+		}
+	}
+	match out.WriteTrailer() {
+		.Ok(_) => t.Fail("expected trailer before header to fail")
+		.Err(e) => ExpectErrorKind(t, e, .EncodeError, "trailer before header")
+	}
+	match out.WriteHeader() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WriteHeader failed: " + e.ToString())
+	}
+	match out.WriteHeader() {
+		.Ok(_) => t.Fail("expected double header to fail")
+		.Err(e) => ExpectErrorKind(t, e, .EncodeError, "double header")
+	}
+	match out.WriteTrailer() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("WriteTrailer failed: " + e.ToString())
+	}
+	match out.WriteTrailer() {
+		.Ok(_) => t.Fail("expected double trailer to fail")
+		.Err(e) => ExpectErrorKind(t, e, .EncodeError, "double trailer")
+	}
+	out.Close()
+	out.Close()
+	t.Assert(out.IsClosed())
+
+	// VideoDecoder EAGAIN -> Frame -> Flush -> EOF -> Resume -> Close
+	var vdec = match VideoDecoder.OpenById(lib, 27, "videotoolbox") {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("VideoDecoder.OpenById failed: " + e.ToString())
+			return
+		}
+	}
+	match vdec.ReceiveFrame() {
+		.Ok(_) => t.Fail("expected EAGAIN before any packet")
+		.Err(e) => ExpectErrorKind(t, e, .Again, "empty video decoder")
+	}
+	let vpkt: List[U8] = [1u8, 2u8, 3u8, 4u8]
+	match vdec.SendPacket(vpkt.AsSlice(), 100, 90) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Video SendPacket failed: " + e.ToString())
+	}
+	match vdec.ReceiveFrame() {
+		.Ok(opt) => {
+			match opt {
+				.Some(f) => {
+					t.Assert(f.IsVideo())
+					t.Assert(!f.IsAudio())
+					t.Assert(!f.IsEmpty())
+					t.Equal(f.pts, 100)
+				}
+				.None => t.Fail("expected decoded video frame")
+			}
+		}
+		.Err(e) => t.Fail("Video ReceiveFrame failed: " + e.ToString())
+	}
+	match vdec.Flush() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Video Flush failed: " + e.ToString())
+	}
+	match vdec.ReceiveFrame() {
+		.Ok(opt) => {
+			if opt != .None {
+				t.Fail("expected .None after Flush")
+			}
+		}
+		.Err(e) => t.Fail("Video EOF after Flush failed: " + e.ToString())
+	}
+	vdec.Close()
+	vdec.Close()
+
+	// AudioDecoder
+	var adec = match AudioDecoder.OpenById(lib, 86018) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("AudioDecoder.OpenById failed: " + e.ToString())
+			return
+		}
+	}
+	let apkt: List[U8] = [0u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+	match adec.SendPacket(apkt.AsSlice(), 480, 480) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Audio SendPacket failed: " + e.ToString())
+	}
+	match adec.ReceiveFrame() {
+		.Ok(opt) => {
+			match opt {
+				.Some(f) => {
+					t.Assert(f.IsAudio())
+					t.Assert(!f.IsVideo())
+					t.Equal(f.nbSamples, 2)
+				}
+				.None => t.Fail("expected decoded audio frame")
+			}
+		}
+		.Err(e) => t.Fail("Audio ReceiveFrame failed: " + e.ToString())
+	}
+	adec.Close()
+	adec.Close()
+
+	// SwsScaler & SwrResampler
+	var sws = match SwsScaler.New(lib, 2, 1, AV_PIX_FMT_RGBA, 2, 1, AV_PIX_FMT_RGBA) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("SwsScaler.New failed: " + e.ToString())
+			return
+		}
+	}
+	let imgSrc: List[U8] = [10u8, 20u8, 30u8, 40u8, 50u8, 60u8, 70u8, 80u8]
+	var imgDst: List[U8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	match sws.ScaleInto(imgSrc.AsSlice(), var imgDst) {
+		.Ok(_) => t.Equal(imgDst[4], 50u8)
+		.Err(e) => t.Fail("ScaleInto failed: " + e.ToString())
+	}
+	sws.Close()
+	sws.Close()
+
+	var swr = match SwrResampler.New(lib, 48000, 2, AV_SAMPLE_FMT_S16, 48000, 2, AV_SAMPLE_FMT_S16) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("SwrResampler.New failed: " + e.ToString())
+			return
+		}
+	}
+	let audSrc: List[U8] = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+	var audDst: List[U8] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	match swr.ConvertInto(audSrc.AsSlice(), 2, var audDst) {
+		.Ok(n) => {
+			t.Equal(n, 2)
+			t.Equal(audDst[7], 8u8)
+		}
+		.Err(e) => t.Fail("ConvertInto failed: " + e.ToString())
+	}
+	swr.Close()
+	swr.Close()
+
+	// Empty frame check
+	let empty = FfmpegFrame{}
+	t.Assert(empty.IsEmpty())
+	t.Equal(MockActiveHandleCount(mock), 0)
+}
+
+@Test
+fun TestAdversarialInputsAndUseAfterClose(t: ^testing.Test) {
+	let mock = NewMockBackend()
+	let lib = match NewMockLib(mock) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("NewMockLib failed: " + e.ToString())
+			return
+		}
+	}
+
+	// Empty / NUL-byte paths
+	match FfmpegLib.LoadFromDir("") {
+		.Ok(_) => t.Fail("expected empty dir to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "empty dir")
+	}
+	match FfmpegLib.LoadFromDir("bad\0dir") {
+		.Ok(_) => t.Fail("expected NUL dir to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "NUL dir")
+	}
+	match FfmpegLib.LoadFromDir("nonexistent_ffmpeg_dir_xyz_999") {
+		.Ok(_) => t.Fail("expected missing dir to fail")
+		.Err(e) => ExpectErrorKind(t, e, .LibraryNotFound, "missing dir")
+	}
+	match MediaInput.Open(lib, "") {
+		.Ok(_) => t.Fail("expected empty input path to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "empty input")
+	}
+	match MediaInput.Open(lib, "a\0b.mp4") {
+		.Ok(_) => t.Fail("expected NUL input path to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "NUL input")
+	}
+	match MediaOutput.Create(lib, "out.mp4", "m\0p4") {
+		.Ok(_) => t.Fail("expected NUL format name to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "NUL format")
+	}
+	match VideoDecoder.OpenById(lib, 0, "") {
+		.Ok(_) => t.Fail("expected codecId 0 to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "codecId 0")
+	}
+	match VideoDecoder.OpenById(lib, 27, "missing_hw") {
+		.Ok(_) => t.Fail("expected unknown hw device to fail")
+		.Err(e) => ExpectErrorKind(t, e, .HwAccelUnavailable, "unknown hw")
+	}
+	match AudioDecoder.OpenById(lib, -5) {
+		.Ok(_) => t.Fail("expected negative codecId to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "negative codecId")
+	}
+
+	// Scaler & resampler bounds
+	match SwsScaler.New(lib, 0, 10, AV_PIX_FMT_RGBA, 10, 10, AV_PIX_FMT_RGBA) {
+		.Ok(_) => t.Fail("expected width 0 to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "width 0")
+	}
+	match SwsScaler.New(lib, 16385, 10, AV_PIX_FMT_RGBA, 10, 10, AV_PIX_FMT_RGBA) {
+		.Ok(_) => t.Fail("expected width 16385 to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "width 16385")
+	}
+	match SwrResampler.New(lib, 999, 2, AV_SAMPLE_FMT_S16, 48000, 2, AV_SAMPLE_FMT_S16) {
+		.Ok(_) => t.Fail("expected low sample rate to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "rate 999")
+	}
+	match SwrResampler.New(lib, 48000, 65, AV_SAMPLE_FMT_S16, 48000, 2, AV_SAMPLE_FMT_S16) {
+		.Ok(_) => t.Fail("expected channels 65 to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "channels 65")
+	}
+	match SwrResampler.New(lib, 48000, 2, 99, 48000, 2, AV_SAMPLE_FMT_S16) {
+		.Ok(_) => t.Fail("expected invalid sample format to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "sample fmt 99")
+	}
+
+	// Undersized buffer checks & use-after-close
+	var sws = match SwsScaler.New(lib, 2, 2, AV_PIX_FMT_RGBA, 2, 2, AV_PIX_FMT_RGBA) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("SwsScaler.New failed: " + e.ToString())
+			return
+		}
+	}
+	let small: List[U8] = [1u8, 2u8, 3u8, 4u8]
+	var big: List[U8] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+	]
+	match sws.ScaleInto(small.AsSlice(), var big) {
+		.Ok(_) => t.Fail("expected undersized src to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "small sws src")
+	}
+	var smallDst: List[U8] = [0u8, 0u8, 0u8, 0u8]
+	match sws.ScaleInto(big.AsSlice(), var smallDst) {
+		.Ok(_) => t.Fail("expected undersized dst to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "small sws dst")
+	}
+	sws.Close()
+	match sws.ScaleInto(big.AsSlice(), var big) {
+		.Ok(_) => t.Fail("expected closed sws to fail")
+		.Err(e) => ExpectErrorKind(t, e, .Closed, "closed sws")
+	}
+
+	var swr = match SwrResampler.New(lib, 48000, 2, AV_SAMPLE_FMT_S16, 48000, 2, AV_SAMPLE_FMT_S16) {
+		.Ok(r) => r
+		.Err(e) => {
+			t.Fail("SwrResampler.New failed: " + e.ToString())
+			return
+		}
+	}
+	match swr.ConvertInto(small.AsSlice(), -1, var big) {
+		.Ok(_) => t.Fail("expected negative frames to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "negative frames")
+	}
+	match swr.ConvertInto(small.AsSlice(), 4, var big) {
+		.Ok(_) => t.Fail("expected undersized audio src to fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "small swr src")
+	}
+	swr.Close()
+	match swr.ConvertInto(big.AsSlice(), 1, var big) {
+		.Ok(_) => t.Fail("expected closed swr to fail")
+		.Err(e) => ExpectErrorKind(t, e, .Closed, "closed swr")
+	}
+
+	// Use-after-close on input, output, video & audio decoders
+	var inp = match MediaInput.Open(lib, "x.mp4") {
+		.Ok(i) => i
+		.Err(e) => {
+			t.Fail("Open failed: " + e.ToString())
+			return
+		}
+	}
+	inp.Close()
+	match inp.StreamCount() {
+		.Ok(_) => t.Fail("expected closed StreamCount to fail")
+		.Err(e) => ExpectErrorKind(t, e, .Closed, "closed StreamCount")
+	}
+	match inp.ReadPacketBytes() {
+		.Ok(_) => t.Fail("expected closed ReadPacketBytes to fail")
+		.Err(e) => ExpectErrorKind(t, e, .Closed, "closed ReadPacketBytes")
+	}
+
+	var out = match MediaOutput.Create(lib, "x.mp4", "") {
+		.Ok(o) => o
+		.Err(e) => {
+			t.Fail("Create failed: " + e.ToString())
+			return
+		}
+	}
+	out.Close()
+	match out.WriteHeader() {
+		.Ok(_) => t.Fail("expected closed WriteHeader to fail")
+		.Err(e) => ExpectErrorKind(t, e, .Closed, "closed WriteHeader")
+	}
+
+	var vd = match VideoDecoder.OpenById(lib, 27, "") {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("Video OpenById failed: " + e.ToString())
+			return
+		}
+	}
+	vd.Close()
+	match vd.SendPacket(small.AsSlice(), 0, 0) {
+		.Ok(_) => t.Fail("expected closed vdec SendPacket to fail")
+		.Err(e) => ExpectErrorKind(t, e, .Closed, "closed vdec send")
+	}
+	match vd.ReceiveFrame() {
+		.Ok(_) => t.Fail("expected closed vdec ReceiveFrame to fail")
+		.Err(e) => ExpectErrorKind(t, e, .Closed, "closed vdec recv")
+	}
+	match vd.Flush() {
+		.Ok(_) => t.Fail("expected closed vdec Flush to fail")
+		.Err(e) => ExpectErrorKind(t, e, .Closed, "closed vdec flush")
+	}
+
+	var ad = match AudioDecoder.OpenById(lib, 86018) {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("Audio OpenById failed: " + e.ToString())
+			return
+		}
+	}
+	ad.Close()
+	match ad.SendPacket(small.AsSlice(), 0, 0) {
+		.Ok(_) => t.Fail("expected closed adec SendPacket to fail")
+		.Err(e) => ExpectErrorKind(t, e, .Closed, "closed adec send")
+	}
+
+	// Fault injection flags
+	mock.failHwAccel = true
+	match lib.ProbeHwDecoders() {
+		.Ok(_) => t.Fail("expected HwAccelUnavailable")
+		.Err(e) => ExpectErrorKind(t, e, .HwAccelUnavailable, "hw fault")
+	}
+	mock.failHwAccel = false
+
+	t.Equal(MockActiveHandleCount(mock), 0)
+}
+
+@Test
+fun TestCandidateResolutionCrossPlatform(t: ^testing.Test) {
+	let lin = ResolveLibraryCandidatesForOs(.AvFormat, "/opt/ffmpeg/lib", "linux")
+	t.Equal(lin.Len(), 4)
+	t.Equal(lin[0], "/opt/ffmpeg/lib/libavformat.so.62")
+	t.Equal(lin[3], "/opt/ffmpeg/lib/libavformat.so")
+
+	let mac = ResolveLibraryCandidatesForOs(.AvCodec, "/opt/homebrew/lib", "macos")
+	t.Equal(mac.Len(), 4)
+	t.Equal(mac[0], "/opt/homebrew/lib/libavcodec.62.dylib")
+	t.Equal(mac[3], "/opt/homebrew/lib/libavcodec.dylib")
+
+	let win = ResolveLibraryCandidatesForOs(.SwScale, "C:/ffmpeg/bin", "windows")
+	t.Equal(win.Len(), 4)
+	t.Equal(win[0], "C:/ffmpeg/bin/swscale-9.dll")
+	t.Equal(win[3], "C:/ffmpeg/bin/swscale.dll")
+
+	let all = ResolveAllCandidates("")
+	t.Equal(all.Len(), 20)
+}
+
+@Test
+fun TestStress10kMockDecoderCyclesZeroLeak(t: ^testing.Test) {
+	let mock = NewMockBackend()
+	let lib = match NewMockLib(mock) {
+		.Ok(l) => l
+		.Err(e) => {
+			t.Fail("NewMockLib failed: " + e.ToString())
+			return
+		}
+	}
+	let pkt: List[U8] = [0xAAu8, 0xBBu8, 0xCCu8, 0xDDu8]
+	var i: I64 = 0
+	for i < 10000 {
+		var dec = match VideoDecoder.OpenById(lib, 27, "") {
+			.Ok(d) => d
+			.Err(e) => {
+				t.Fail("OpenById failed at " + i.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		match dec.SendPacket(pkt.AsSlice(), i, i) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("SendPacket failed: " + e.ToString())
+				dec.Close()
+				return
+			}
+		}
+		match dec.ReceiveFrame() {
+			.Ok(opt) => {
+				match opt {
+					.Some(f) => t.Equal(f.pts, i)
+					.None => t.Fail("missing frame at " + i.ToString())
+				}
+			}
+			.Err(e) => {
+				t.Fail("ReceiveFrame failed: " + e.ToString())
+				dec.Close()
+				return
+			}
+		}
+		dec.Close()
+		i += 1
+	}
+	t.Equal(mock.videoDecAllocCount, 10000)
+	t.Equal(mock.videoDecFreeCount, 10000)
+	t.Equal(MockActiveHandleCount(mock), 0)
+}

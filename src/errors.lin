@@ -1,0 +1,170 @@
+//! Structured error types and helpers for FFmpeg dynamic bindings.
+
+/// Package version matching `lin.toml`.
+pub const VERSION: String = "0.1.0"
+
+/// Classification of errors produced by the FFmpeg loader, demuxer, decoder, scaler, or resampler.
+pub enum FfmpegErrorKind {
+	/// Operation attempted on an unloaded `FfmpegLib`.
+	NotLoaded
+	/// One or more required FFmpeg shared libraries could not be opened.
+	LibraryNotFound
+	/// A required FFmpeg C ABI symbol was missing from the loaded library.
+	SymbolNotFound
+	/// Loaded FFmpeg library versions are unsupported or belong to mixed major eras.
+	UnsupportedAbi
+	/// Operation attempted after the handle was already closed.
+	Closed
+	/// Input argument was empty, contained a NUL byte, or violated numeric bounds.
+	InvalidArgument
+	/// Failed to open a media container, output context, or codec.
+	OpenFailed
+	/// Decoding packet or draining decoder failed.
+	DecodeError
+	/// Encoding, header/trailer write, scaling, or resampling failed.
+	EncodeError
+	/// End of stream reached (`AVERROR_EOF`).
+	Eof
+	/// More input is needed before output is available (`AVERROR(EAGAIN)`).
+	Again
+	/// Requested hardware acceleration device type is unavailable.
+	HwAccelUnavailable
+}
+
+def FfmpegErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.NotLoaded => "not loaded"
+			.LibraryNotFound => "library not found"
+			.SymbolNotFound => "symbol not found"
+			.UnsupportedAbi => "unsupported ABI"
+			.Closed => "closed"
+			.InvalidArgument => "invalid argument"
+			.OpenFailed => "open failed"
+			.DecodeError => "decode error"
+			.EncodeError => "encode error"
+			.Eof => "EOF"
+			.Again => "again"
+			.HwAccelUnavailable => "hardware acceleration unavailable"
+		}
+	}
+}
+
+def FfmpegErrorKind: Eq {
+	pub fun Eq(self, other: FfmpegErrorKind) -> Bool {
+		match self {
+			.NotLoaded => match other {
+				.NotLoaded => true
+				_ => false
+			}
+			.LibraryNotFound => match other {
+				.LibraryNotFound => true
+				_ => false
+			}
+			.SymbolNotFound => match other {
+				.SymbolNotFound => true
+				_ => false
+			}
+			.UnsupportedAbi => match other {
+				.UnsupportedAbi => true
+				_ => false
+			}
+			.Closed => match other {
+				.Closed => true
+				_ => false
+			}
+			.InvalidArgument => match other {
+				.InvalidArgument => true
+				_ => false
+			}
+			.OpenFailed => match other {
+				.OpenFailed => true
+				_ => false
+			}
+			.DecodeError => match other {
+				.DecodeError => true
+				_ => false
+			}
+			.EncodeError => match other {
+				.EncodeError => true
+				_ => false
+			}
+			.Eof => match other {
+				.Eof => true
+				_ => false
+			}
+			.Again => match other {
+				.Again => true
+				_ => false
+			}
+			.HwAccelUnavailable => match other {
+				.HwAccelUnavailable => true
+				_ => false
+			}
+		}
+	}
+}
+
+/// Structured error returned by all fallible operations in `ffmpeg`.
+pub struct FfmpegError {
+	pub kind: FfmpegErrorKind
+	pub message: String
+	pub avErrCode: I32 = 0
+}
+
+def FfmpegError {
+	/// Constructs a new error with zero FFmpeg numeric error code.
+	pub fun New(kind: FfmpegErrorKind, message: String) -> FfmpegError {
+		FfmpegError{ kind: kind; message: message; avErrCode: 0 }
+	}
+
+	/// Constructs a new error carrying the raw negative `AVERROR` return code.
+	pub fun WithCode(kind: FfmpegErrorKind, message: String, code: I32) -> FfmpegError {
+		FfmpegError{ kind: kind; message: message; avErrCode: code }
+	}
+}
+
+def FfmpegError: ToString {
+	pub fun ToString(self) -> String {
+		var s = self.kind.ToString()
+		if self.message.Len() > 0 {
+			s = s + ": " + self.message
+		}
+		if self.avErrCode != 0 {
+			s = s + " (averr=" + self.avErrCode.ToString() + ")"
+		}
+		s
+	}
+}
+
+/// Returns `true` if `s` contains an interior NUL (`\0`) byte.
+pub fun HasNulByte(s: String) -> Bool {
+	var i: I64 = 0
+	let n = s.Len()
+	for i < n {
+		if s.ByteAt(i) == 0u8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Validates that `s` is non-empty and free of interior NUL bytes.
+pub fun ValidateNonEmptyNoNul(s: String, label: String) -> Unit ! FfmpegError {
+	if s.Len() == 0 {
+		return .Err(FfmpegError.New(.InvalidArgument, label + " must not be empty"))
+	}
+	if HasNulByte(s) {
+		return .Err(FfmpegError.New(.InvalidArgument, label + " must not contain NUL bytes"))
+	}
+	.Ok(.())
+}
+
+/// Validates that `s` (which may be empty) contains no interior NUL bytes.
+pub fun ValidateOptionalNoNul(s: String, label: String) -> Unit ! FfmpegError {
+	if HasNulByte(s) {
+		return .Err(FfmpegError.New(.InvalidArgument, label + " must not contain NUL bytes"))
+	}
+	.Ok(.())
+}

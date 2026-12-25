@@ -1,0 +1,483 @@
+//! Dynamic FFmpeg 6/7/8 library loader built on `dynload.SafeRegistry`.
+//!
+//! All 5 libraries (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`)
+//! are opened and validated together before atomic publication. Failed attempts close only
+//! freshly opened handles; successful reloads keep prior handles mapped for process lifetime
+//! so no in-flight C function pointer ever becomes dangling.
+
+import core.ffi
+import dynload
+import std.alloc
+import std.ffi as sffi
+
+/// Resolved FFmpeg C ABI function table (or mock backend pointer when `isMock` is true).
+pub struct FfmpegVtable {
+	pub isMock: Bool
+	pub mock: ?^MockBackend
+	pub versions: FfmpegVersions
+	pub abiEra: I32
+	pub libPath: String
+
+	// Retained native handles (never prematurely dlclosed once published).
+	pub avformatHandle: ?dynload.DynHandle
+	pub avcodecHandle: ?dynload.DynHandle
+	pub avutilHandle: ?dynload.DynHandle
+	pub swscaleHandle: ?dynload.DynHandle
+	pub swresampleHandle: ?dynload.DynHandle
+
+	// libavutil symbols
+	pub avutilVersion: ?ffi.CFunc[() -> U32]
+	pub avFrameAlloc: ?ffi.CFunc[() -> ?*ffi.CVoid]
+	pub avFrameFree: ?ffi.CFunc[(*?*ffi.CVoid) -> Unit]
+	pub avFrameUnref: ?ffi.CFunc[(*ffi.CVoid) -> Unit]
+	pub avHwdeviceIterateTypes: ?ffi.CFunc[(I32) -> I32]
+	pub avHwdeviceGetTypeName: ?ffi.CFunc[(I32) -> ?*U8]
+	pub avHwdeviceFindTypeByName: ?ffi.CFunc[(*U8) -> I32]
+
+	// libavcodec symbols
+	pub avcodecVersion: ?ffi.CFunc[() -> U32]
+	pub avcodecFindDecoder: ?ffi.CFunc[(I32) -> ?*ffi.CVoid]
+	pub avcodecAllocContext3: ?ffi.CFunc[(?*ffi.CVoid) -> ?*ffi.CVoid]
+	pub avcodecOpen2: ?ffi.CFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> I32]
+	pub avcodecFreeContext: ?ffi.CFunc[(*?*ffi.CVoid) -> Unit]
+	pub avcodecSendPacket: ?ffi.CFunc[(*ffi.CVoid, ?*ffi.CVoid) -> I32]
+	pub avcodecReceiveFrame: ?ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> I32]
+	pub avcodecFlushBuffers: ?ffi.CFunc[(*ffi.CVoid) -> Unit]
+	pub avPacketAlloc: ?ffi.CFunc[() -> ?*ffi.CVoid]
+	pub avPacketFree: ?ffi.CFunc[(*?*ffi.CVoid) -> Unit]
+	pub avPacketUnref: ?ffi.CFunc[(*ffi.CVoid) -> Unit]
+
+	// libavformat symbols
+	pub avformatVersion: ?ffi.CFunc[() -> U32]
+	pub avformatOpenInput: ?ffi.CFunc[(*?*ffi.CVoid, *U8, ?*ffi.CVoid, ?*ffi.CVoid) -> I32]
+	pub avformatFindStreamInfo: ?ffi.CFunc[(*ffi.CVoid, ?*ffi.CVoid) -> I32]
+	pub avformatCloseInput: ?ffi.CFunc[(*?*ffi.CVoid) -> Unit]
+	pub avReadFrame: ?ffi.CFunc[(*ffi.CVoid, *ffi.CVoid) -> I32]
+	pub avformatAllocOutputContext2: ?ffi.CFunc[(*?*ffi.CVoid, ?*ffi.CVoid, ?*U8, *U8) -> I32]
+	pub avformatWriteHeader: ?ffi.CFunc[(*ffi.CVoid, ?*ffi.CVoid) -> I32]
+	pub avWriteTrailer: ?ffi.CFunc[(*ffi.CVoid) -> I32]
+	pub avformatFreeContext: ?ffi.CFunc[(*ffi.CVoid) -> Unit]
+	pub avioOpen: ?ffi.CFunc[(*?*ffi.CVoid, *U8, I32) -> I32]
+	pub avioClosep: ?ffi.CFunc[(*?*ffi.CVoid) -> I32]
+
+	// libswscale symbols
+	pub swscaleVersion: ?ffi.CFunc[() -> U32]
+	pub swsGetContext: ?ffi.CFunc[(I32, I32, I32, I32, I32, I32, I32, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid]
+	pub swsFreeContext: ?ffi.CFunc[(?*ffi.CVoid) -> Unit]
+
+	// libswresample symbols
+	pub swresampleVersion: ?ffi.CFunc[() -> U32]
+	pub swrInit: ?ffi.CFunc[(*ffi.CVoid) -> I32]
+	pub swrFree: ?ffi.CFunc[(*?*ffi.CVoid) -> Unit]
+}
+
+struct FfmpegLibInner {
+	lock: dynload.LoaderLock
+	registry: dynload.SafeRegistry[^FfmpegVtable]
+	mockTable: ?^FfmpegVtable
+	retiredTables: List[^FfmpegVtable]
+}
+
+/// Safe handle to a dynamically loaded (or mock) FFmpeg 6/7/8 runtime library set.
+pub struct FfmpegLib {
+	inner: ^FfmpegLibInner
+}
+
+const FFMPEG_CSTR_STACK_CAP: I64 = 1024
+
+/// Invokes `op` with a NUL-terminated copy of `s` (already validated NUL-free).
+pub fun WithFfmpegCString[R](s: String, op: (*U8) -> R) -> R ! FfmpegError {
+	try ValidateOptionalNoNul(s, "C string")
+	let n = s.Len()
+	if n < FFMPEG_CSTR_STACK_CAP {
+		var buf: Array[U8, FFMPEG_CSTR_STACK_CAP] = Array.Zero()
+		var i: I64 = 0
+		for i < n {
+			buf[i] = s.ByteAt(i)
+			i += 1
+		}
+		buf[n] = 0u8
+		// SAFETY: buf is stack-allocated with length n + 1 and NUL-terminated for the duration of op.
+		return .Ok(unsafe { op(buf.AsPtr()) })
+	}
+	match sffi.ToCString(s) {
+		.Some(p) => {
+			defer {
+				// SAFETY: p was allocated by std.ffi.ToCString and is freed exactly once on exit.
+				unsafe alloc.Free(p)
+			}
+			.Ok(op(p))
+		}
+		.None => .Err(FfmpegError.New(.InvalidArgument, "failed to convert string to C string"))
+	}
+}
+
+fun OpenFirstCandidate(candidates: List[String]) -> dynload.DynHandle ! dynload.DynError {
+	var firstErr: ?dynload.DynError = .None
+	for cand in candidates {
+		match dynload.Open(cand) {
+			.Ok(h) => return .Ok(h)
+			.Err(err) => {
+				if firstErr == .None {
+					firstErr = .Some(err)
+				}
+			}
+		}
+	}
+	match firstErr {
+		.Some(err) => .Err(err)
+		.None => .Err(dynload.DynError.New(.NoCandidates, "no FFmpeg shared library candidates provided"))
+	}
+}
+
+fun MapDynError(err: dynload.DynError) -> FfmpegError {
+	match err.kind {
+		.SymbolNotFound => FfmpegError.New(.SymbolNotFound, err.message)
+		.InvalidPath => FfmpegError.New(.InvalidArgument, err.message)
+		.InvalidSymbol => FfmpegError.New(.InvalidArgument, err.message)
+		.Closed => FfmpegError.New(.Closed, err.message)
+		.OpenFailed => FfmpegError.New(.LibraryNotFound, err.message)
+		.NoCandidates => FfmpegError.New(.LibraryNotFound, err.message)
+	}
+}
+
+fun ResolveAllLibraries(
+	avformatHandle: dynload.DynHandle,
+	avformatPath: String,
+	dir: String,
+	abiErrSlot: ^?FfmpegError
+) -> ^FfmpegVtable ! dynload.DynError {
+	let sFmtVer = try dynload.Sym(avformatHandle, "avformat_version")
+	let sFmtOpen = try dynload.Sym(avformatHandle, "avformat_open_input")
+	let sFmtInfo = try dynload.Sym(avformatHandle, "avformat_find_stream_info")
+	let sFmtClose = try dynload.Sym(avformatHandle, "avformat_close_input")
+	let sReadFrame = try dynload.Sym(avformatHandle, "av_read_frame")
+	let sFmtAllocOut = try dynload.Sym(avformatHandle, "avformat_alloc_output_context2")
+	let sFmtWriteHdr = try dynload.Sym(avformatHandle, "avformat_write_header")
+	let sWriteTrl = try dynload.Sym(avformatHandle, "av_write_trailer")
+	let sFmtFree = try dynload.Sym(avformatHandle, "avformat_free_context")
+	let sAvioOpen = try dynload.Sym(avformatHandle, "avio_open")
+	let sAvioClosep = try dynload.Sym(avformatHandle, "avio_closep")
+
+	var opened: List[dynload.DynHandle] = []
+	var published = false
+	defer {
+		if !published {
+			for h in opened {
+				dynload.Close(h)
+			}
+		}
+	}
+
+	let avcodecHandle = try OpenFirstCandidate(ResolveLibraryCandidates(.AvCodec, dir))
+	opened.Push(avcodecHandle)
+	let avutilHandle = try OpenFirstCandidate(ResolveLibraryCandidates(.AvUtil, dir))
+	opened.Push(avutilHandle)
+	let swscaleHandle = try OpenFirstCandidate(ResolveLibraryCandidates(.SwScale, dir))
+	opened.Push(swscaleHandle)
+	let swresampleHandle = try OpenFirstCandidate(ResolveLibraryCandidates(.SwResample, dir))
+	opened.Push(swresampleHandle)
+
+	let sCodVer = try dynload.Sym(avcodecHandle, "avcodec_version")
+	let sCodFind = try dynload.Sym(avcodecHandle, "avcodec_find_decoder")
+	let sCodAlloc = try dynload.Sym(avcodecHandle, "avcodec_alloc_context3")
+	let sCodOpen = try dynload.Sym(avcodecHandle, "avcodec_open2")
+	let sCodFree = try dynload.Sym(avcodecHandle, "avcodec_free_context")
+	let sCodSend = try dynload.Sym(avcodecHandle, "avcodec_send_packet")
+	let sCodRecv = try dynload.Sym(avcodecHandle, "avcodec_receive_frame")
+	let sCodFlush = try dynload.Sym(avcodecHandle, "avcodec_flush_buffers")
+	let sPktAlloc = try dynload.Sym(avcodecHandle, "av_packet_alloc")
+	let sPktFree = try dynload.Sym(avcodecHandle, "av_packet_free")
+	let sPktUnref = try dynload.Sym(avcodecHandle, "av_packet_unref")
+
+	let sUtlVer = try dynload.Sym(avutilHandle, "avutil_version")
+	let sFrmAlloc = try dynload.Sym(avutilHandle, "av_frame_alloc")
+	let sFrmFree = try dynload.Sym(avutilHandle, "av_frame_free")
+	let sFrmUnref = try dynload.Sym(avutilHandle, "av_frame_unref")
+	let sHwIter = try dynload.Sym(avutilHandle, "av_hwdevice_iterate_types")
+	let sHwName = try dynload.Sym(avutilHandle, "av_hwdevice_get_type_name")
+	let sHwFind = try dynload.Sym(avutilHandle, "av_hwdevice_find_type_by_name")
+
+	let sSwsVer = try dynload.Sym(swscaleHandle, "swscale_version")
+	let sSwsGet = try dynload.Sym(swscaleHandle, "sws_getContext")
+	let sSwsFree = try dynload.Sym(swscaleHandle, "sws_freeContext")
+
+	let sSwrVer = try dynload.Sym(swresampleHandle, "swresample_version")
+	let sSwrInit = try dynload.Sym(swresampleHandle, "swr_init")
+	let sSwrFree = try dynload.Sym(swresampleHandle, "swr_free")
+
+	let fnFmtVer = sFmtVer.AsFunc[() -> U32]()
+	let fnCodVer = sCodVer.AsFunc[() -> U32]()
+	let fnUtlVer = sUtlVer.AsFunc[() -> U32]()
+	let fnSwsVer = sSwsVer.AsFunc[() -> U32]()
+	let fnSwrVer = sSwrVer.AsFunc[() -> U32]()
+
+	// SAFETY: Each version symbol was resolved with signature `unsigned (*)(void)` from its matching library.
+	let versions = unsafe {
+		FfmpegVersions{
+			avformat: fnFmtVer.Call()
+			avcodec: fnCodVer.Call()
+			avutil: fnUtlVer.Call()
+			swscale: fnSwsVer.Call()
+			swresample: fnSwrVer.Call()
+		}
+	}
+
+	let era = match ValidateFfmpegVersions(versions) {
+		.Ok(e) => e
+		.Err(err) => {
+			*abiErrSlot = .Some(err)
+			return .Err(dynload.DynError.New(.SymbolNotFound, err.message))
+		}
+	}
+
+	let tbl = box FfmpegVtable{
+		isMock: false
+		mock: .None
+		versions: versions
+		abiEra: era
+		libPath: avformatPath
+		avformatHandle: .Some(avformatHandle)
+		avcodecHandle: .Some(avcodecHandle)
+		avutilHandle: .Some(avutilHandle)
+		swscaleHandle: .Some(swscaleHandle)
+		swresampleHandle: .Some(swresampleHandle)
+		avutilVersion: .Some(fnUtlVer)
+		avFrameAlloc: .Some(sFrmAlloc.AsFunc[() -> ?*ffi.CVoid]())
+		avFrameFree: .Some(sFrmFree.AsFunc[(*?*ffi.CVoid) -> Unit]())
+		avFrameUnref: .Some(sFrmUnref.AsFunc[(*ffi.CVoid) -> Unit]())
+		avHwdeviceIterateTypes: .Some(sHwIter.AsFunc[(I32) -> I32]())
+		avHwdeviceGetTypeName: .Some(sHwName.AsFunc[(I32) -> ?*U8]())
+		avHwdeviceFindTypeByName: .Some(sHwFind.AsFunc[(*U8) -> I32]())
+		avcodecVersion: .Some(fnCodVer)
+		avcodecFindDecoder: .Some(sCodFind.AsFunc[(I32) -> ?*ffi.CVoid]())
+		avcodecAllocContext3: .Some(sCodAlloc.AsFunc[(?*ffi.CVoid) -> ?*ffi.CVoid]())
+		avcodecOpen2: .Some(sCodOpen.AsFunc[(*ffi.CVoid, *ffi.CVoid, ?*ffi.CVoid) -> I32]())
+		avcodecFreeContext: .Some(sCodFree.AsFunc[(*?*ffi.CVoid) -> Unit]())
+		avcodecSendPacket: .Some(sCodSend.AsFunc[(*ffi.CVoid, ?*ffi.CVoid) -> I32]())
+		avcodecReceiveFrame: .Some(sCodRecv.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> I32]())
+		avcodecFlushBuffers: .Some(sCodFlush.AsFunc[(*ffi.CVoid) -> Unit]())
+		avPacketAlloc: .Some(sPktAlloc.AsFunc[() -> ?*ffi.CVoid]())
+		avPacketFree: .Some(sPktFree.AsFunc[(*?*ffi.CVoid) -> Unit]())
+		avPacketUnref: .Some(sPktUnref.AsFunc[(*ffi.CVoid) -> Unit]())
+		avformatVersion: .Some(fnFmtVer)
+		avformatOpenInput: .Some(sFmtOpen.AsFunc[(*?*ffi.CVoid, *U8, ?*ffi.CVoid, ?*ffi.CVoid) -> I32]())
+		avformatFindStreamInfo: .Some(sFmtInfo.AsFunc[(*ffi.CVoid, ?*ffi.CVoid) -> I32]())
+		avformatCloseInput: .Some(sFmtClose.AsFunc[(*?*ffi.CVoid) -> Unit]())
+		avReadFrame: .Some(sReadFrame.AsFunc[(*ffi.CVoid, *ffi.CVoid) -> I32]())
+		avformatAllocOutputContext2: .Some(sFmtAllocOut.AsFunc[(*?*ffi.CVoid, ?*ffi.CVoid, ?*U8, *U8) -> I32]())
+		avformatWriteHeader: .Some(sFmtWriteHdr.AsFunc[(*ffi.CVoid, ?*ffi.CVoid) -> I32]())
+		avWriteTrailer: .Some(sWriteTrl.AsFunc[(*ffi.CVoid) -> I32]())
+		avformatFreeContext: .Some(sFmtFree.AsFunc[(*ffi.CVoid) -> Unit]())
+		avioOpen: .Some(sAvioOpen.AsFunc[(*?*ffi.CVoid, *U8, I32) -> I32]())
+		avioClosep: .Some(sAvioClosep.AsFunc[(*?*ffi.CVoid) -> I32]())
+		swscaleVersion: .Some(fnSwsVer)
+		swsGetContext: .Some(sSwsGet.AsFunc[(I32, I32, I32, I32, I32, I32, I32, ?*ffi.CVoid, ?*ffi.CVoid, ?*ffi.CVoid) -> ?*ffi.CVoid]())
+		swsFreeContext: .Some(sSwsFree.AsFunc[(?*ffi.CVoid) -> Unit]())
+		swresampleVersion: .Some(fnSwrVer)
+		swrInit: .Some(sSwrInit.AsFunc[(*ffi.CVoid) -> I32]())
+		swrFree: .Some(sSwrFree.AsFunc[(*?*ffi.CVoid) -> Unit]())
+	}
+	published = true
+	.Ok(tbl)
+}
+
+fun NewEmptyInner() -> ^FfmpegLibInner {
+	box FfmpegLibInner{
+		lock: dynload.LoaderLock.New()
+		registry: dynload.SafeRegistry[^FfmpegVtable].New()
+		mockTable: .None
+		retiredTables: List[^FfmpegVtable].New()
+	}
+}
+
+fun LoadIntoInner(inner: ^FfmpegLibInner, dir: String) -> Unit ! FfmpegError {
+	let candidates = ResolveLibraryCandidates(.AvFormat, dir)
+	let abiErrSlot: ^?FfmpegError = box .None
+	match inner.registry.LoadCandidates(candidates, (handle, path) => { ResolveAllLibraries(handle, path, dir, abiErrSlot) }) {
+		.Ok(tbl) => {
+			inner.lock.With(() => { inner.retiredTables.Push(tbl) })
+			.Ok(.())
+		}
+		.Err(err) => {
+			if let .Some(abiErr) = *abiErrSlot {
+				return .Err(abiErr)
+			}
+			.Err(MapDynError(err))
+		}
+	}
+}
+
+/// Returns the active `FfmpegVtable`, or `.NotLoaded` if neither native libraries nor a mock backend are loaded.
+pub fun ActiveVtable(lib: FfmpegLib) -> ^FfmpegVtable ! FfmpegError {
+	let inner = lib.inner
+	let mockOpt = inner.lock.With(() => inner.mockTable)
+	if let .Some(m) = mockOpt {
+		return .Ok(m)
+	}
+	match inner.registry.Current() {
+		.Some(tbl) => .Ok(tbl)
+		.None => .Err(FfmpegError.New(.NotLoaded, "FFmpeg library is not loaded"))
+	}
+}
+
+/// Builds a mock `FfmpegVtable` wrapping `backend` and validates its versions against FFmpeg 6/7/8.
+fun BuildMockVtable(backend: ^MockBackend) -> ^FfmpegVtable ! FfmpegError {
+	let versions = backend.lock.With(() => backend.versions)
+	let era = try ValidateFfmpegVersions(versions)
+	.Ok(box FfmpegVtable{
+		isMock: true
+		mock: .Some(backend)
+		versions: versions
+		abiEra: era
+		libPath: "<mock>"
+		avformatHandle: .None
+		avcodecHandle: .None
+		avutilHandle: .None
+		swscaleHandle: .None
+		swresampleHandle: .None
+		avutilVersion: .None
+		avFrameAlloc: .None
+		avFrameFree: .None
+		avFrameUnref: .None
+		avHwdeviceIterateTypes: .None
+		avHwdeviceGetTypeName: .None
+		avHwdeviceFindTypeByName: .None
+		avcodecVersion: .None
+		avcodecFindDecoder: .None
+		avcodecAllocContext3: .None
+		avcodecOpen2: .None
+		avcodecFreeContext: .None
+		avcodecSendPacket: .None
+		avcodecReceiveFrame: .None
+		avcodecFlushBuffers: .None
+		avPacketAlloc: .None
+		avPacketFree: .None
+		avPacketUnref: .None
+		avformatVersion: .None
+		avformatOpenInput: .None
+		avformatFindStreamInfo: .None
+		avformatCloseInput: .None
+		avReadFrame: .None
+		avformatAllocOutputContext2: .None
+		avformatWriteHeader: .None
+		avWriteTrailer: .None
+		avformatFreeContext: .None
+		avioOpen: .None
+		avioClosep: .None
+		swscaleVersion: .None
+		swsGetContext: .None
+		swsFreeContext: .None
+		swresampleVersion: .None
+		swrInit: .None
+		swrFree: .None
+	})
+}
+
+/// Creates a `FfmpegLib` backed by a custom `MockBackend` (validates ABI versions strictly).
+pub fun NewMockLib(backend: ^MockBackend) -> FfmpegLib ! FfmpegError {
+	let tbl = try BuildMockVtable(backend)
+	let inner = NewEmptyInner()
+	inner.mockTable = .Some(tbl)
+	.Ok(FfmpegLib{ inner: inner })
+}
+
+def FfmpegLib {
+	/// Loads FFmpeg 6/7/8 shared libraries from `LIN_FFMPEG_DIR`, `FFMPEG_LIB_PATH`, or OS defaults.
+	pub fun LoadDefault() -> FfmpegLib ! FfmpegError {
+		let inner = NewEmptyInner()
+		try LoadIntoInner(inner, "")
+		.Ok(FfmpegLib{ inner: inner })
+	}
+
+	/// Loads FFmpeg 6/7/8 shared libraries strictly from `dir`.
+	pub fun LoadFromDir(dir: String) -> FfmpegLib ! FfmpegError {
+		try ValidateNonEmptyNoNul(dir, "FFmpeg library directory")
+		let inner = NewEmptyInner()
+		try LoadIntoInner(inner, dir)
+		.Ok(FfmpegLib{ inner: inner })
+	}
+
+	/// Returns `true` when either native FFmpeg libraries or the mock backend are active.
+	pub fun IsLoaded(self) -> Bool {
+		let inner = self.inner
+		let hasMock = inner.lock.With(() => inner.mockTable != .None)
+		if hasMock {
+			return true
+		}
+		inner.registry.IsLoaded()
+	}
+
+	/// Returns the packed version integers of all 5 FFmpeg libraries.
+	pub fun Versions(self) -> FfmpegVersions ! FfmpegError {
+		let tbl = try ActiveVtable(self)
+		.Ok(tbl.versions)
+	}
+
+	/// Returns the number of replaced native library handles retired by `dynload.SafeRegistry`.
+	pub fun RetiredCount(self) -> I64 {
+		self.inner.registry.RetiredCount()
+	}
+
+	/// Enumerates hardware decode device types reported by `av_hwdevice_iterate_types`.
+	pub fun ProbeHwDecoders(self) -> List[String] ! FfmpegError {
+		let tbl = try ActiveVtable(self)
+		if tbl.isMock {
+			let mock = match tbl.mock {
+				.Some(m) => m
+				.None => return .Err(FfmpegError.New(.NotLoaded, "mock backend missing"))
+			}
+			mock.lock.Acquire()
+			defer {
+				mock.lock.Release()
+			}
+			if mock.failHwAccel {
+				return .Err(FfmpegError.New(.HwAccelUnavailable, "no hardware decoder devices available"))
+			}
+			let out: List[String] = []
+			for name in mock.hwDecoders {
+				out.Push(name)
+			}
+			return .Ok(out)
+		}
+		let fnIter = match tbl.avHwdeviceIterateTypes {
+			.Some(f) => f
+			.None => return .Err(FfmpegError.New(.SymbolNotFound, "av_hwdevice_iterate_types missing"))
+		}
+		let fnName = match tbl.avHwdeviceGetTypeName {
+			.Some(f) => f
+			.None => return .Err(FfmpegError.New(.SymbolNotFound, "av_hwdevice_get_type_name missing"))
+		}
+		let out: List[String] = []
+		var prev: I32 = 0
+		var guard: I64 = 0
+		for guard < 128 {
+			// SAFETY: av_hwdevice_iterate_types takes the previous AVHWDeviceType enum value (0 = NONE).
+			let next = unsafe { fnIter.Call(prev) }
+			if next == 0 {
+				break
+			}
+			// SAFETY: next was just returned by av_hwdevice_iterate_types as a valid device type enum.
+			let namePtr = unsafe { fnName.Call(next) }
+			if let .Some(p) = namePtr {
+				// SAFETY: av_hwdevice_get_type_name returns a static NUL-terminated C string.
+				let name = unsafe { sffi.StringFromC(p) }
+				if name.Len() > 0 {
+					out.Push(name)
+				}
+			}
+			prev = next
+			guard += 1
+		}
+		.Ok(out)
+	}
+
+	/// Creates a loaded `FfmpegLib` backed by an offline in-memory mock for headless CI and benchmarks.
+	pub fun FromMockForTest() -> FfmpegLib {
+		let mock = NewMockBackend()
+		match NewMockLib(mock) {
+			.Ok(lib) => lib
+			.Err(err) => panic ("ffmpeg.FromMockForTest failed: " + err.ToString())
+		}
+	}
+}

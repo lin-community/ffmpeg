@@ -1,0 +1,31 @@
+//! Decoded video or audio frame representation returned by `VideoDecoder` and `AudioDecoder`.
+
+/// Container for a decoded video frame or audio sample buffer.
+pub struct FfmpegFrame {
+	pub width: I64 = 0
+	pub height: I64 = 0
+	pub pixelFormat: I32 = -1
+	pub sampleRate: I64 = 0
+	pub channels: I64 = 0
+	pub nbSamples: I64 = 0
+	pub pts: I64 = 0
+	pub data: List[U8] = []
+	pub linesize: List[I64] = []
+}
+
+def FfmpegFrame {
+	/// Returns `true` when this frame carries valid video dimensions and a pixel format.
+	pub fun IsVideo(self) -> Bool {
+		self.width > 0 && self.height > 0 && self.pixelFormat >= 0
+	}
+
+	/// Returns `true` when this frame carries valid audio sample parameters.
+	pub fun IsAudio(self) -> Bool {
+		self.sampleRate > 0 && self.channels > 0 && self.nbSamples > 0
+	}
+
+	/// Returns `true` when the frame holds no payload bytes and no video/audio metadata.
+	pub fun IsEmpty(self) -> Bool {
+		self.data.Len() == 0 && !self.IsVideo() && !self.IsAudio()
+	}
+}

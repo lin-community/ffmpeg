@@ -1,0 +1,109 @@
+//! Offline mock-backed benchmarks for `ffmpeg` (reproducible on machines without system FFmpeg).
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+@Bench
+fun BenchFfmpegVersionDecode(b: ^testing.Bench) {
+	let v6 = FfmpegVersions{
+		avformat: EncodeFfmpegVersion(60u32, 3u32, 100u32)
+		avcodec: EncodeFfmpegVersion(60u32, 3u32, 100u32)
+		avutil: EncodeFfmpegVersion(58u32, 2u32, 100u32)
+		swscale: EncodeFfmpegVersion(7u32, 1u32, 100u32)
+		swresample: EncodeFfmpegVersion(4u32, 10u32, 100u32)
+	}
+	let v7 = DefaultMockVersions()
+	let v8 = FfmpegVersions{
+		avformat: EncodeFfmpegVersion(62u32, 1u32, 0u32)
+		avcodec: EncodeFfmpegVersion(62u32, 2u32, 1u32)
+		avutil: EncodeFfmpegVersion(60u32, 0u32, 100u32)
+		swscale: EncodeFfmpegVersion(9u32, 0u32, 100u32)
+		swresample: EncodeFfmpegVersion(6u32, 0u32, 100u32)
+	}
+	let idx = box 0
+	b.Iter(() => {
+		let cur = if (*idx & 3) == 0 {
+			v6
+		} else if (*idx & 3) == 1 {
+			v7
+		} else {
+			v8
+		}
+		*idx += 1
+		let era = match ValidateFfmpegVersions(cur) {
+			.Ok(e) => e
+			.Err(_) => -1
+		}
+		b.Keep(era)
+	})
+}
+
+@Bench
+fun BenchFfmpegMockDecoderRoundtrip(b: ^testing.Bench) {
+	let lib = FfmpegLib.FromMockForTest()
+	let dec = match VideoDecoder.OpenById(lib, 27, "") {
+		.Ok(d) => d
+		.Err(e) => panic ("BenchFfmpegMockDecoderRoundtrip open failed: " + e.ToString())
+	}
+	let pkt: List[U8] = [0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x67u8, 0x42u8, 0x00u8, 0x1Eu8]
+	let pts = box 0
+	b.Iter(() => {
+		let p = *pts
+		*pts += 1
+		var d = dec
+		match d.SendPacket(pkt.AsSlice(), p, p) {
+			.Ok(_) => {}
+			.Err(e) => panic ("send failed: " + e.ToString())
+		}
+		var out: I64 = 0
+		match d.ReceiveFrame() {
+			.Ok(opt) => {
+				if let .Some(f) = opt {
+					out = f.pts + f.data.Len()
+				}
+			}
+			.Err(e) => panic ("recv failed: " + e.ToString())
+		}
+		b.Keep(out)
+	})
+	var closeDec = dec
+	closeDec.Close()
+}
+
+@Bench
+fun BenchFfmpegMockSwsScaleCall(b: ^testing.Bench) {
+	let lib = FfmpegLib.FromMockForTest()
+	let sws = match SwsScaler.New(lib, 4, 2, AV_PIX_FMT_RGBA, 4, 2, AV_PIX_FMT_RGBA) {
+		.Ok(s) => s
+		.Err(e) => panic ("BenchFfmpegMockSwsScaleCall open failed: " + e.ToString())
+	}
+	let src = List[U8].WithCapacity(32)
+	let dst = List[U8].WithCapacity(32)
+	var k: I64 = 0
+	for k < 32 {
+		src.Push((k & 0xFF) as U8)
+		dst.Push(0u8)
+		k += 1
+	}
+	let idx = box 0
+	b.Iter(() => {
+		let i = *idx
+		*idx += 1
+		var s = sws
+		var localDst = dst
+		match s.ScaleInto(src.AsSlice(), var localDst) {
+			.Ok(_) => b.Keep(localDst[i & 31] as I64)
+			.Err(e) => panic ("scale failed: " + e.ToString())
+		}
+	})
+	var closeSws = sws
+	closeSws.Close()
+}
+
+@Bench
+fun BenchFfmpegCandidateResolve(b: ^testing.Bench) {
+	b.Iter(() => {
+		let cands = ResolveAllCandidates("")
+		b.Keep(cands.Len())
+	})
+}
