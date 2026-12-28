@@ -57,12 +57,11 @@ fun OpenNativeDecoder(tbl: ^FfmpegVtable, isVideo: Bool, codecId: I32, hwDevice:
 			.Some(f) => f
 			.None => return .Err(FfmpegError.New(.SymbolNotFound, "av_hwdevice_find_type_by_name missing"))
 		}
-		let hwType = try WithFfmpegCString(hwDevice, (cname) => {
-			// SAFETY: cname is NUL-terminated for the duration of av_hwdevice_find_type_by_name.
+		let hwType = try WithFfmpegCString(hwDevice) { cname =>
 			unsafe {
 				fnFindHw.Call(cname)
 			}
-		})
+		}
 		if hwType == 0 {
 			return .Err(FfmpegError.New(.HwAccelUnavailable, "unknown hardware device type: " + hwDevice))
 		}
@@ -195,7 +194,7 @@ fun SendPacketState(state: ^DecoderState, data: Slice[U8], pts: I64, dts: I64) -
 	// Native AVPacket field writes are gated until ABI-verified C getter/setter shims are linked.
 	.Err(FfmpegError.New(
 		.UnsupportedAbi,
-		"native avcodec_send_packet requires ABI-verified AVPacket shim for FFmpeg " + state.vtable.abiEra.ToString()
+		"native avcodec_send_packet requires ABI-verified AVPacket shim for FFmpeg " + state.vtable.abiEra.ToString(),
 	))
 }
 
@@ -224,7 +223,7 @@ fun ReceiveFrameState(state: ^DecoderState) -> ?FfmpegFrame ! FfmpegError {
 	}
 	.Err(FfmpegError.New(
 		.UnsupportedAbi,
-		"native avcodec_receive_frame requires ABI-verified AVFrame shim for FFmpeg " + state.vtable.abiEra.ToString()
+		"native avcodec_receive_frame requires ABI-verified AVFrame shim for FFmpeg " + state.vtable.abiEra.ToString(),
 	))
 }
 

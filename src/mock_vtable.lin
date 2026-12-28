@@ -65,7 +65,7 @@ pub fun NewMockBackend() -> ^MockBackend {
 			pts: 1024
 			keyframe: false
 			data: p1Data
-		}
+		},
 	]
 	box MockBackend{
 		lock: dynload.LoaderLock.New()
@@ -97,12 +97,12 @@ pub fun NewMockBackend() -> ^MockBackend {
 
 /// Returns total active (allocated minus freed) mock objects across all FFmpeg subsystems.
 pub fun MockActiveHandleCount(m: ^MockBackend) -> I64 {
-	m.lock.With(() => {
+	m.lock.With { =>
 		m.inputAllocCount - m.inputFreeCount + (m.outputAllocCount - m.outputFreeCount) +
 			(m.videoDecAllocCount - m.videoDecFreeCount) +
 			(m.audioDecAllocCount - m.audioDecFreeCount) + (m.swsAllocCount - m.swsFreeCount) +
 			(m.swrAllocCount - m.swrFreeCount)
-	})
+	}
 }
 
 /// Copies a byte slice into a new `List[U8]`.

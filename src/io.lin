@@ -61,12 +61,11 @@ def MediaInput {
 		}
 
 		var ctx: ?*ffi.CVoid = .None
-		let openRc = try WithFfmpegCString(path, (cpath) => {
-			// SAFETY: &ctx points to a valid local nullable AVFormatContext*; cpath is NUL-terminated for the call.
+		let openRc = try WithFfmpegCString(path) { cpath =>
 			unsafe {
 				fnOpen.Call(&ctx, cpath, .None, .None)
 			}
-		})
+		}
 		if openRc < 0 {
 			return .Err(AvErrorToFfmpegError(openRc, "avformat_open_input failed: " + path, .OpenFailed))
 		}
@@ -117,7 +116,7 @@ def MediaInput {
 		// Native struct field offsets are intentionally not dereferenced without verified C headers.
 		.Err(FfmpegError.New(
 			.UnsupportedAbi,
-			"native AVFormatContext nb_streams getter requires ABI-verified shim for FFmpeg " + state.vtable.abiEra.ToString()
+			"native AVFormatContext nb_streams getter requires ABI-verified shim for FFmpeg " + state.vtable.abiEra.ToString(),
 		))
 	}
 
@@ -157,7 +156,7 @@ def MediaInput {
 		// Native AVPacket field extraction is intentionally gated until verified C getter shims are linked.
 		.Err(FfmpegError.New(
 			.UnsupportedAbi,
-			"native AVPacket field reader requires ABI-verified shim for FFmpeg " + state.vtable.abiEra.ToString()
+			"native AVPacket field reader requires ABI-verified shim for FFmpeg " + state.vtable.abiEra.ToString(),
 		))
 	}
 
@@ -252,12 +251,12 @@ def MediaOutput {
 			.None => return .Err(FfmpegError.New(.SymbolNotFound, "avformat_alloc_output_context2 missing"))
 		}
 		var ctx: ?*ffi.CVoid = .None
-		let rc = try WithFfmpegCString(path, (cpath) => {
+		let rc = try WithFfmpegCString(path) { cpath =>
 			if formatName.Len() == 0 {
 				// SAFETY: &ctx is a valid local slot and cpath is NUL-terminated for the call.
 				return unsafe { fnAlloc.Call(&ctx, .None, .None, cpath) }
 			}
-			match WithFfmpegCString(formatName, (cfmt) => {
+			match WithFfmpegCString(formatName, cfmt => {
 				// SAFETY: &ctx is valid; cfmt and cpath are NUL-terminated for the call.
 				unsafe {
 					fnAlloc.Call(&ctx, .None, .Some(cfmt), cpath)
@@ -266,7 +265,7 @@ def MediaOutput {
 				.Ok(r) => r
 				.Err(_) => AVERROR_EINVAL
 			}
-		})
+		}
 		if rc < 0 || ctx == .None {
 			if let .Some(rawCtx) = ctx {
 				if let .Some(fnFree) = tbl.avformatFreeContext {

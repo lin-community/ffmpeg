@@ -143,7 +143,7 @@ pub fun ValidateFfmpegVersions(v: FfmpegVersions) -> I32 ! FfmpegError {
 	} else {
 		return .Err(FfmpegError.New(
 			.UnsupportedAbi,
-			"unsupported libavformat major version " + fmtMaj.ToString() + " (supported: FFmpeg 6/7/8, majors 60/61/62)"
+			"unsupported libavformat major version " + fmtMaj.ToString() + " (supported: FFmpeg 6/7/8, majors 60/61/62)",
 		))
 	}
 
@@ -309,7 +309,7 @@ pub fun ValidateScaleParams(
 	srcFmt: I32,
 	dstW: I64,
 	dstH: I64,
-	dstFmt: I32
+	dstFmt: I32,
 ) -> struct(I64, I64) ! FfmpegError {
 	let srcBytes = try EstimateVideoBufferBytes(srcW, srcH, srcFmt)
 	let dstBytes = try EstimateVideoBufferBytes(dstW, dstH, dstFmt)
@@ -342,7 +342,7 @@ pub fun ValidateResampleParams(
 	inFmt: I32,
 	outRate: I64,
 	outChannels: I64,
-	outFmt: I32
+	outFmt: I32,
 ) -> struct(I64, I64) ! FfmpegError {
 	if inRate < MIN_AUDIO_RATE || inRate > MAX_AUDIO_RATE || outRate < MIN_AUDIO_RATE || outRate > MAX_AUDIO_RATE {
 		return .Err(FfmpegError.New(.InvalidArgument, "sample rate must be within [1000, 384000]"))
@@ -386,7 +386,7 @@ pub fun DefaultLibraryNamesForOs(comp: FfmpegLibComponent, osName: String) -> Li
 			.AvUtil => ["avutil-60.dll", "avutil-59.dll", "avutil-58.dll", "avutil.dll"]
 			.SwScale => ["swscale-9.dll", "swscale-8.dll", "swscale-7.dll", "swscale.dll"]
 			.SwResample => [
-				"swresample-6.dll", "swresample-5.dll", "swresample-4.dll", "swresample.dll"
+				"swresample-6.dll", "swresample-5.dll", "swresample-4.dll", "swresample.dll",
 			]
 		}
 	}
@@ -394,33 +394,34 @@ pub fun DefaultLibraryNamesForOs(comp: FfmpegLibComponent, osName: String) -> Li
 		return match comp {
 			.AvFormat => [
 				"libavformat.62.dylib", "libavformat.61.dylib", "libavformat.60.dylib",
-				"libavformat.dylib"
+				"libavformat.dylib",
 			]
 			.AvCodec => [
 				"libavcodec.62.dylib", "libavcodec.61.dylib", "libavcodec.60.dylib",
-				"libavcodec.dylib"
+				"libavcodec.dylib",
 			]
 			.AvUtil => [
-				"libavutil.60.dylib", "libavutil.59.dylib", "libavutil.58.dylib", "libavutil.dylib"
+				"libavutil.60.dylib", "libavutil.59.dylib", "libavutil.58.dylib", "libavutil.dylib",
 			]
 			.SwScale => [
-				"libswscale.9.dylib", "libswscale.8.dylib", "libswscale.7.dylib", "libswscale.dylib"
+				"libswscale.9.dylib", "libswscale.8.dylib", "libswscale.7.dylib",
+				"libswscale.dylib",
 			]
 			.SwResample => [
 				"libswresample.6.dylib", "libswresample.5.dylib", "libswresample.4.dylib",
-				"libswresample.dylib"
+				"libswresample.dylib",
 			]
 		}
 	}
 	match comp {
 		.AvFormat => [
-			"libavformat.so.62", "libavformat.so.61", "libavformat.so.60", "libavformat.so"
+			"libavformat.so.62", "libavformat.so.61", "libavformat.so.60", "libavformat.so",
 		]
 		.AvCodec => ["libavcodec.so.62", "libavcodec.so.61", "libavcodec.so.60", "libavcodec.so"]
 		.AvUtil => ["libavutil.so.60", "libavutil.so.59", "libavutil.so.58", "libavutil.so"]
 		.SwScale => ["libswscale.so.9", "libswscale.so.8", "libswscale.so.7", "libswscale.so"]
 		.SwResample => [
-			"libswresample.so.6", "libswresample.so.5", "libswresample.so.4", "libswresample.so"
+			"libswresample.so.6", "libswresample.so.5", "libswresample.so.4", "libswresample.so",
 		]
 	}
 }

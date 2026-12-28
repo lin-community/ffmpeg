@@ -522,7 +522,7 @@ fun TestAdversarialInputsAndUseAfterClose(t: ^testing.Test) {
 	}
 	let small: List[U8] = [1u8, 2u8, 3u8, 4u8]
 	var big: List[U8] = [
-		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 	]
 	match sws.ScaleInto(small.AsSlice(), var big) {
 		.Ok(_) => t.Fail("expected undersized src to fail")

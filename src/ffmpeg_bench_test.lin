@@ -21,7 +21,7 @@ fun BenchFfmpegVersionDecode(b: ^testing.Bench) {
 		swresample: EncodeFfmpegVersion(6u32, 0u32, 100u32)
 	}
 	let idx = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let cur = if (*idx & 3) == 0 {
 			v6
 		} else if (*idx & 3) == 1 {
@@ -35,7 +35,7 @@ fun BenchFfmpegVersionDecode(b: ^testing.Bench) {
 			.Err(_) => -1
 		}
 		b.Keep(era)
-	})
+	}
 }
 
 @Bench
@@ -47,7 +47,7 @@ fun BenchFfmpegMockDecoderRoundtrip(b: ^testing.Bench) {
 	}
 	let pkt: List[U8] = [0x00u8, 0x00u8, 0x00u8, 0x01u8, 0x67u8, 0x42u8, 0x00u8, 0x1Eu8]
 	let pts = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let p = *pts
 		*pts += 1
 		var d = dec
@@ -65,7 +65,7 @@ fun BenchFfmpegMockDecoderRoundtrip(b: ^testing.Bench) {
 			.Err(e) => panic ("recv failed: " + e.ToString())
 		}
 		b.Keep(out)
-	})
+	}
 	var closeDec = dec
 	closeDec.Close()
 }
@@ -86,7 +86,7 @@ fun BenchFfmpegMockSwsScaleCall(b: ^testing.Bench) {
 		k += 1
 	}
 	let idx = box 0
-	b.Iter(() => {
+	b.Iter { =>
 		let i = *idx
 		*idx += 1
 		var s = sws
@@ -95,15 +95,15 @@ fun BenchFfmpegMockSwsScaleCall(b: ^testing.Bench) {
 			.Ok(_) => b.Keep(localDst[i & 31] as I64)
 			.Err(e) => panic ("scale failed: " + e.ToString())
 		}
-	})
+	}
 	var closeSws = sws
 	closeSws.Close()
 }
 
 @Bench
 fun BenchFfmpegCandidateResolve(b: ^testing.Bench) {
-	b.Iter(() => {
+	b.Iter { =>
 		let cands = ResolveAllCandidates("")
 		b.Keep(cands.Len())
-	})
+	}
 }

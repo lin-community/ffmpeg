@@ -28,7 +28,7 @@ def SwsScaler {
 		srcFmt: I32,
 		dstW: I64,
 		dstH: I64,
-		dstFmt: I32
+		dstFmt: I32,
 	) -> SwsScaler ! FfmpegError {
 		let bounds = try ValidateScaleParams(srcW, srcH, srcFmt, dstW, dstH, dstFmt)
 		let tbl = try ActiveVtable(lib)
@@ -72,7 +72,7 @@ def SwsScaler {
 				SWS_BILINEAR,
 				.None,
 				.None,
-				.None
+				.None,
 			)
 		}
 		if ctx == .None {
@@ -118,7 +118,7 @@ def SwsScaler {
 		// Native sws_scale requires planar pointer/stride arrays matching an ABI-verified shim.
 		.Err(FfmpegError.New(
 			.UnsupportedAbi,
-			"native sws_scale requires ABI-verified planar shim for FFmpeg " + state.vtable.abiEra.ToString()
+			"native sws_scale requires ABI-verified planar shim for FFmpeg " + state.vtable.abiEra.ToString(),
 		))
 	}
 
@@ -191,7 +191,7 @@ def SwrResampler {
 		inFmt: I32,
 		outRate: I64,
 		outChannels: I64,
-		outFmt: I32
+		outFmt: I32,
 	) -> SwrResampler ! FfmpegError {
 		let bps = try ValidateResampleParams(inRate, inChannels, inFmt, outRate, outChannels, outFmt)
 		let tbl = try ActiveVtable(lib)
@@ -225,7 +225,7 @@ def SwrResampler {
 		// FFmpeg 6/7/8 swr_alloc_set_opts2 takes AVChannelLayout by pointer, requiring an ABI-verified shim.
 		.Err(FfmpegError.New(
 			.UnsupportedAbi,
-			"native swr_alloc_set_opts2 requires ABI-verified AVChannelLayout shim for FFmpeg " + tbl.abiEra.ToString()
+			"native swr_alloc_set_opts2 requires ABI-verified AVChannelLayout shim for FFmpeg " + tbl.abiEra.ToString(),
 		))
 	}
 
@@ -262,7 +262,7 @@ def SwrResampler {
 		}
 		.Err(FfmpegError.New(
 			.UnsupportedAbi,
-			"native swr_convert requires ABI-verified shim for FFmpeg " + state.vtable.abiEra.ToString()
+			"native swr_convert requires ABI-verified shim for FFmpeg " + state.vtable.abiEra.ToString(),
 		))
 	}
 

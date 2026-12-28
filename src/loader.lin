@@ -7,7 +7,7 @@
 
 import core.ffi
 import dynload
-import std.alloc
+import core.alloc
 import std.ffi as sffi
 
 /// Resolved FFmpeg C ABI function table (or mock backend pointer when `isMock` is true).
@@ -145,7 +145,7 @@ fun ResolveAllLibraries(
 	avformatHandle: dynload.DynHandle,
 	avformatPath: String,
 	dir: String,
-	abiErrSlot: ^?FfmpegError
+	abiErrSlot: ^?FfmpegError,
 ) -> ^FfmpegVtable ! dynload.DynError {
 	let sFmtVer = try dynload.Sym(avformatHandle, "avformat_version")
 	let sFmtOpen = try dynload.Sym(avformatHandle, "avformat_open_input")
@@ -159,7 +159,7 @@ fun ResolveAllLibraries(
 	let sAvioOpen = try dynload.Sym(avformatHandle, "avio_open")
 	let sAvioClosep = try dynload.Sym(avformatHandle, "avio_closep")
 
-	var opened: List[dynload.DynHandle] = []
+	let opened: List[dynload.DynHandle] = []
 	var published = false
 	defer {
 		if !published {
@@ -296,7 +296,7 @@ fun LoadIntoInner(inner: ^FfmpegLibInner, dir: String) -> Unit ! FfmpegError {
 	let abiErrSlot: ^?FfmpegError = box .None
 	match inner.registry.LoadCandidates(candidates, (handle, path) => { ResolveAllLibraries(handle, path, dir, abiErrSlot) }) {
 		.Ok(tbl) => {
-			inner.lock.With(() => { inner.retiredTables.Push(tbl) })
+			inner.lock.With { => inner.retiredTables.Push(tbl) }
 			.Ok(.())
 		}
 		.Err(err) => {
@@ -311,7 +311,7 @@ fun LoadIntoInner(inner: ^FfmpegLibInner, dir: String) -> Unit ! FfmpegError {
 /// Returns the active `FfmpegVtable`, or `.NotLoaded` if neither native libraries nor a mock backend are loaded.
 pub fun ActiveVtable(lib: FfmpegLib) -> ^FfmpegVtable ! FfmpegError {
 	let inner = lib.inner
-	let mockOpt = inner.lock.With(() => inner.mockTable)
+	let mockOpt = inner.lock.With(=> inner.mockTable)
 	if let .Some(m) = mockOpt {
 		return .Ok(m)
 	}
@@ -323,7 +323,7 @@ pub fun ActiveVtable(lib: FfmpegLib) -> ^FfmpegVtable ! FfmpegError {
 
 /// Builds a mock `FfmpegVtable` wrapping `backend` and validates its versions against FFmpeg 6/7/8.
 fun BuildMockVtable(backend: ^MockBackend) -> ^FfmpegVtable ! FfmpegError {
-	let versions = backend.lock.With(() => backend.versions)
+	let versions = backend.lock.With(=> backend.versions)
 	let era = try ValidateFfmpegVersions(versions)
 	.Ok(box FfmpegVtable{
 		isMock: true
@@ -401,7 +401,7 @@ def FfmpegLib {
 	/// Returns `true` when either native FFmpeg libraries or the mock backend are active.
 	pub fun IsLoaded(self) -> Bool {
 		let inner = self.inner
-		let hasMock = inner.lock.With(() => inner.mockTable != .None)
+		let hasMock = inner.lock.With(=> inner.mockTable != .None)
 		if hasMock {
 			return true
 		}
