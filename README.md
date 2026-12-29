@@ -1,5 +1,8 @@
 # ffmpeg
 
+> [!WARNING]
+> **Experimental (Symbol Probe + Offline Mock Backend Only)**: Native library calls for `StreamCount`, `ReadPacketBytes`, `SendPacket`, `ReceiveFrame`, `ScaleInto`, and `SwrResampler.New`/`ConvertInto` intentionally return `.UnsupportedAbi` because FFmpeg 6/7/8 C struct layouts (`AVFormatContext`, `AVPacket`, `AVFrame`, `AVChannelLayout`) vary across ABI versions. Only symbol loading/probing and the offline mock backend are active today.
+
 Cross-platform dynamic FFI bindings for **FFmpeg 6 / 7 / 8** (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`) for the [Lin](https://github.com/linlang-dev/lin) programming language, built on top of [`dynload`](https://github.com/lin-community/dynload).
 
 - Zero compile-time `@Link` dependency on system FFmpeg libraries.

@@ -1,5 +1,8 @@
 # ffmpeg
 
+> [!WARNING]
+> **Experimental (Symbol Probe + Offline Mock Backend Only) / 实验性（仅符号探测 + 离线 Mock 后端）**：因 FFmpeg 6/7/8 各主版本的 C 结构体内存布局（`AVFormatContext`、`AVPacket`、`AVFrame`、`AVChannelLayout`）存在 ABI 差异，真库模式下的 `StreamCount`、`ReadPacketBytes`、`SendPacket`、`ReceiveFrame`、`ScaleInto` 与 `SwrResampler.New`/`ConvertInto` 当前有意统一返回 `.UnsupportedAbi`；目前仅提供动态库符号探测与离线 Mock 后端。
+
 面向 [Lin](https://github.com/linlang-dev/lin) 语言的跨平台 **FFmpeg 6 / 7 / 8**（`libavformat`、`libavcodec`、`libavutil`、`libswscale`、`libswresample`）动态 FFI 绑定库，基于 [`dynload`](https://github.com/lin-community/dynload) 构建。
 
 - 编译期零 `@Link` 静态链接依赖。
