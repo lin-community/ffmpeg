@@ -705,3 +705,44 @@ fun TestStress10kMockDecoderCyclesZeroLeak(t: ^testing.Test) {
 	t.Equal(mock.videoDecFreeCount, 10000)
 	t.Equal(MockActiveHandleCount(mock), 0)
 }
+
+@Test
+fun TestVersionSyncAndNullGuards(t: ^testing.Test) {
+	t.Equal(VERSION, "0.1.2")
+	t.Assert(!HasNulByte(""))
+	t.Assert(!HasNulByte("video.mp4"))
+	t.Assert(HasNulByte("a\0b"))
+	t.Assert(HasNulByte("\0"))
+
+	match ValidateNonEmptyNoNul("ok.mp4", "path") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match ValidateNonEmptyNoNul("", "path") {
+		.Ok(_) => t.Fail("empty string must fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "empty")
+	}
+	match ValidateNonEmptyNoNul("a\0b", "path") {
+		.Ok(_) => t.Fail("NUL string must fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "NUL")
+	}
+	match ValidateOptionalNoNul("", "fmt") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail(e.ToString())
+	}
+	match ValidateOptionalNoNul("mp4\0", "fmt") {
+		.Ok(_) => t.Fail("NUL optional string must fail")
+		.Err(e) => ExpectErrorKind(t, e, .InvalidArgument, "NUL optional")
+	}
+
+	t.Assert(AbiLayoutForEra(6) != .None)
+	t.Assert(AbiLayoutForEra(7) != .None)
+	t.Assert(AbiLayoutForEra(8) != .None)
+	t.Assert(AbiLayoutForEra(5) == .None)
+	t.Assert(AbiLayoutForEra(9) == .None)
+
+	let err = FfmpegError.WithCode(.DecodeError, "corrupt", AVERROR_INVALIDDATA)
+	t.Assert(err.ToString().Contains("decode error"))
+	t.Assert(err.ToString().Contains("corrupt"))
+	t.Assert(err.ToString().Contains(AVERROR_INVALIDDATA.ToString()))
+}

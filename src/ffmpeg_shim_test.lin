@@ -67,9 +67,13 @@ pub fun TestShimLoaderAndStreamInfoMock(t: ^testing.Test) {
 pub fun TestNativeCShimEndToEndDemuxDecodeScaleAndRace(t: ^testing.Test) {
 	let shimPath = match os.LookupEnv("LIN_FFMPEG_SHIM_LIB") {
 		.Some(p) => p
-		.None => return
+		.None => {
+			t.Skip("LIN_FFMPEG_SHIM_LIB not set")
+			return
+		}
 	}
 	if shimPath.Len() == 0 {
+		t.Skip("LIN_FFMPEG_SHIM_LIB is empty")
 		return
 	}
 

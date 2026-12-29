@@ -1,7 +1,7 @@
 //! Structured error types and helpers for FFmpeg dynamic bindings.
 
 /// Package version matching `lin.toml`.
-pub const VERSION: String = "0.1.0"
+pub const VERSION: String = "0.1.2"
 
 /// Classification of errors produced by the FFmpeg loader, demuxer, decoder, scaler, or resampler.
 pub enum FfmpegErrorKind {

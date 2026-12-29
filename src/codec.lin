@@ -91,6 +91,7 @@ fun OpenNativeDecoder(tbl: ^FfmpegVtable, isVideo: Bool, codecId: I32, hwDevice:
 			.Some(f) => f
 			.None => return .Err(FfmpegError.New(.SymbolNotFound, "av_hwdevice_find_type_by_name missing"))
 		}
+		// SAFETY: `cname` is a pinned NUL-terminated UTF-8 string valid for the duration of `av_hwdevice_find_type_by_name`.
 		let hwType = try WithFfmpegCString(hwDevice) { cname =>
 			unsafe {
 				fnFindHw.Call(cname)

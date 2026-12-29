@@ -21,7 +21,7 @@ fun TestLiveFfmpegProbeOrSkip(t: ^testing.Test) {
 			}
 		}
 		.Err(e) => {
-			Println("skip TestLiveFfmpegProbeOrSkip: " + e.ToString())
+			t.Skip("live FFmpeg not installed on host: " + e.ToString())
 		}
 	}
 }
