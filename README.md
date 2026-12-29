@@ -1,6 +1,23 @@
 # ffmpeg
 
-Cross-platform dynamic FFmpeg 6/7/8 bindings for Lin via `dynload`, paired with an auditable, ABI-stable C shim (`cshim/lin_ffmpeg_shim.{h,c}`) and an offline `MockBackend` for deterministic headless CI.
+English | [简体中文](README.zh-CN.md)
+
+Cross-platform dynamic FFmpeg 6/7/8 bindings for [Lin](https://github.com/linlang-dev/lin) (`>= 0.22.0`) via `dynload`, paired with an auditable, ABI-stable C shim (`cshim/lin_ffmpeg_shim.{h,c}`) and an offline `MockBackend` for deterministic headless CI.
+
+> **Status:** `(ffi)` package (`lin.toml` omits `pure` intentionally). Real demux/decode/RGBA conversion/scaling runs through the 12-function C shim (`liblin_ffmpeg_shim`); headless tests and CI run offline against `MockBackend`.
+
+## Requirements
+
+- **Lin**: `>= 0.22.0`
+- **Dependency**: `"lin-community/dynload" = ">=0.1.4"`
+- **Runtime (optional for native media)**: FFmpeg 6/7/8 shared libraries plus the built C shim (`cshim/`)
+
+## Installation
+
+```toml
+[dependencies]
+"lin-community/ffmpeg" = "0.1.1"
+```
 
 ## Architecture
 
@@ -40,6 +57,17 @@ fun ProbeAndDecode(path: String) -> Unit ! ffmpeg.FfmpegError {
 	.Ok(.())
 }
 ```
+
+## Benchmarks
+
+Recorded reference medians (`aarch64-macos`):
+
+| Benchmark | Median |
+| :--- | :---: |
+| `VersionDecode` | `38.9 ns` |
+| `MockDecoderRoundtrip` | `968.3 ns` |
+| `MockSwsScaleCall` | `197.6 ns` |
+| `CandidateResolve` | `8.0 us` |
 
 ## License
 
