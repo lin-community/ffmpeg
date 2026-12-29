@@ -1,67 +1,45 @@
 # ffmpeg
 
-> [!WARNING]
-> **Experimental (Symbol Probe + Offline Mock Backend Only)**: Native library calls for `StreamCount`, `ReadPacketBytes`, `SendPacket`, `ReceiveFrame`, `ScaleInto`, and `SwrResampler.New`/`ConvertInto` intentionally return `.UnsupportedAbi` because FFmpeg 6/7/8 C struct layouts (`AVFormatContext`, `AVPacket`, `AVFrame`, `AVChannelLayout`) vary across ABI versions. Only symbol loading/probing and the offline mock backend are active today.
+Cross-platform dynamic FFmpeg 6/7/8 bindings for Lin via `dynload`, paired with an auditable, ABI-stable C shim (`cshim/lin_ffmpeg_shim.{h,c}`) and an offline `MockBackend` for deterministic headless CI.
 
-Cross-platform dynamic FFI bindings for **FFmpeg 6 / 7 / 8** (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`) for the [Lin](https://github.com/linlang-dev/lin) programming language, built on top of [`dynload`](https://github.com/lin-community/dynload).
+## Architecture
 
-- Zero compile-time `@Link` dependency on system FFmpeg libraries.
-- Atomic all-or-nothing loading via `dynload.SafeRegistry` (replaced handles are retired for process lifetime rather than prematurely `dlclose`d).
-- Strict FFmpeg 6 / 7 / 8 major-era ABI validation (unknown or mixed-era libraries fail with `.UnsupportedAbi`).
-- Idempotent `Close()` across `MediaInput`, `MediaOutput`, `VideoDecoder`, `AudioDecoder`, `SwsScaler`, and `SwrResampler`.
-- Offline in-memory mock backend (`FfmpegLib.FromMockForTest()`) so headless CI runs cleanly without FFmpeg installed.
+FFmpeg 6 (`avformat 60`), 7 (`avformat 61`), and 8 (`avformat 62`) shift internal field offsets in `AVFormatContext`, `AVPacket`, `AVFrame`, and `AVCodecContext`. To eliminate brittle struct-offset guessing while keeping zero compile-time C linkage in Lin:
 
-## Requirements
+- **`cshim/lin_ffmpeg_shim.h` & `cshim/lin_ffmpeg_shim.c`**: Small, auditable C shim exposing 12 flat, bounds-checked functions (`lin_ff_abi_version`, `lin_ff_open_input`, `lin_ff_close_input`, `lin_ff_stream_count`, `lin_ff_stream_info`, `lin_ff_read_packet`, `lin_ff_decoder_open`, `lin_ff_decoder_close`, `lin_ff_send_packet`, `lin_ff_receive_frame`, `lin_ff_frame_to_rgba`, `lin_ff_sws_scale_rgba`).
+- **Dynamic loading (`FfmpegLib.LoadShim` / `FfmpegLib.LoadShimDefault`)**: Resolves `LIN_FFMPEG_SHIM_LIB` or standard OS shared library names (`liblin_ffmpeg_shim.dylib` / `.so` / `.dll`), verifies `lin_ff_abi_version() == 1`, and dispatches `MediaInput`, `VideoDecoder`, `AudioDecoder`, and `SwsScaler` directly to native FFmpeg.
+- **Fail-closed fallback**: If only raw FFmpeg libraries are loaded without `liblin_ffmpeg_shim`, struct-dependent calls return `FfmpegErrorKind.ShimNotLoaded` with an explicit build hint.
 
-- Lin `>= 0.21.3`
-- Dependency: `lin-community/dynload >= 0.1.4`
-- Optional runtime FFmpeg shared libraries (FFmpeg 6.x / 7.x / 8.x). Override search paths with `LIN_FFMPEG_DIR` or `FFMPEG_LIB_PATH`.
+## Building the C Shim
+
+```bash
+make -C cshim
+export LIN_FFMPEG_SHIM_LIB="$PWD/cshim/liblin_ffmpeg_shim.dylib" # or .so on Linux
+```
 
 ## Quick Start
 
 ```lin
 import ffmpeg
 
-let lib = ffmpeg.FfmpegLib.FromMockForTest() // or ffmpeg.FfmpegLib.LoadDefault()
-let versions = try lib.Versions()
-let hwDevices = try lib.ProbeHwDecoders()
+fun ProbeAndDecode(path: String) -> Unit ! ffmpeg.FfmpegError {
+	let lib = try ffmpeg.FfmpegLib.LoadShimDefault()
+	var inp = try ffmpeg.MediaInput.Open(lib, path)
+	defer { inp.Close() }
 
-var dec = try ffmpeg.VideoDecoder.OpenById(lib, 27, "")
-defer {
-	dec.Close()
-}
-let packet: List[U8] = [0x00u8, 0x00u8, 0x00u8, 0x01u8]
-try dec.SendPacket(packet.AsSlice(), 0, 0)
-if let .Some(frame) = try dec.ReceiveFrame() {
-	println("decoded frame pts=" + frame.pts.ToString())
+	let info = try inp.StreamInfo(0)
+	var dec = try ffmpeg.VideoDecoder.OpenById(lib, info.codecId, "")
+	defer { dec.Close() }
+
+	if let .Some(pkt) = try inp.ReadPacketBytes() {
+		try dec.SendPacket(pkt.3.AsSlice(), pkt.1, pkt.1)
+		if let .Some(frame) = try dec.ReceiveFrame() {
+			_ = frame
+		}
+	}
+	.Ok(.())
 }
 ```
-
-## Public API Overview
-
-- Errors & ABI: `FfmpegErrorKind`, `FfmpegError`, `FfmpegVersions`, `ValidateFfmpegVersions`, `ResolveAllCandidates`
-- Loader: `FfmpegLib` (`LoadDefault`, `LoadFromDir`, `IsLoaded`, `Versions`, `RetiredCount`, `ProbeHwDecoders`, `FromMockForTest`)
-- Containers: `MediaInput`, `MediaOutput`
-- Codecs & Frames: `FfmpegFrame`, `VideoDecoder`, `AudioDecoder`
-- Conversion: `SwsScaler`, `SwrResampler`
-
-## Known Limitations
-
-- **License disclaimer**: Depending on how it is built, FFmpeg itself is licensed under **LGPL v2.1+** or **GPL v2+/v3+**. This package is an Apache-2.0 dynamic loading wrapper only and **does not bundle or redistribute any FFmpeg binaries**. Downstream applications remain responsible for complying with the license obligations of the host FFmpeg build they load at runtime.
-- **ABI scope**: Only FFmpeg 6 / 7 / 8 major eras (`avformat` 60/61/62, `avcodec` 60/61/62, `avutil` 58/59/60, `swscale` 7/8/9, `swresample` 4/5/6) are accepted; mixed-era or older/newer versions return `.UnsupportedAbi`.
-- **Native struct shims**: To avoid unsafe guesswork on evolving C struct offsets (`AVFormatContext`, `AVPacket`, `AVFrame`, `AVChannelLayout`), native-library calls for `StreamCount`, `ReadPacketBytes`, `SendPacket`, `ReceiveFrame`, `ScaleInto`, and `SwrResampler.New/ConvertInto` fail safely with `.UnsupportedAbi` until ABI-verified C getter/setter shims are linked. The mock backend exercises the complete API and lifecycle state machines in CI.
-- **Retired handles**: Following `dynload.SafeRegistry` semantics, replaced dynamic library handles are kept mapped for the lifetime of the process to prevent dangling function pointers.
-
-## Performance Baselines
-
-Measured with `lin bench . --samples 5 --time 200ms` (warmup `50ms`, `Lin 0.21.3`, `aarch64-macos`, offline mock backend):
-
-| Benchmark | Median | Allocs/op | Notes |
-| :--- | :---: | :---: | :--- |
-| `BenchFfmpegVersionDecode` | 65.0 ns (+/-4.4%) | 0 B / 0 | FFmpeg 6/7/8 `ValidateFfmpegVersions` |
-| `BenchFfmpegMockDecoderRoundtrip` | 4.3 us (+/-3.6%) | 128 B / 4 | Mock `VideoDecoder` send/receive |
-| `BenchFfmpegMockSwsScaleCall` | 707.3 ns (+/-9.6%) | 0 B / 0 | Mock `SwsScaler.ScaleInto` dispatch |
-| `BenchFfmpegCandidateResolve` | 30.8 us (+/-14.5%) | 2.6 KB / 35 | Cross-platform 5-library candidate resolution |
 
 ## License
 

@@ -1,0 +1,290 @@
+@file:When(BuildTarget.IS_TEST)
+
+import std.os
+import std.testing
+
+fun SimpleCrc32(data: Slice[U8]) -> U32 {
+	var crc: U32 = 0xFFFFFFFFu32
+	var i: I64 = 0
+	for i < data.Len() {
+		crc = crc ^ (data[i] as U32)
+		var b: I64 = 0
+		for b < 8 {
+			if (crc & 1u32) != 0u32 {
+				crc = (crc >> 1u32) ^ 0xEDB88320u32
+			} else {
+				crc = crc >> 1u32
+			}
+			b += 1
+		}
+		i += 1
+	}
+	crc ^ 0xFFFFFFFFu32
+}
+
+@Test
+pub fun TestShimLoaderAndStreamInfoMock(t: ^testing.Test) {
+	// 1. Missing shim path returns actionable LibraryNotFound/InvalidArgument error.
+	match FfmpegLib.LoadShim("") {
+		.Ok(_) => t.Fail("empty shim path must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument, "expected InvalidArgument")
+	}
+	match FfmpegLib.LoadShim("/nonexistent/liblin_ffmpeg_shim_missing.dylib") {
+		.Ok(_) => t.Fail("missing shim must fail")
+		.Err(e) => t.Assert(e.kind == .LibraryNotFound, "expected LibraryNotFound")
+	}
+
+	// 2. Mock MediaInput.StreamInfo works consistently with StreamCount.
+	let lib = FfmpegLib.FromMockForTest()
+	t.Assert(!lib.HasShim(), "mock lib does not use native shim")
+	var inp = match MediaInput.Open(lib, "sample.mp4") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	defer {
+		inp.Close()
+	}
+	let st0 = match inp.StreamInfo(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail(e.ToString())
+			return
+		}
+	}
+	t.Equal(st0.codecId, AV_CODEC_ID_H264, "mock stream 0 codec")
+	t.Equal(st0.width, 16, "mock stream 0 width")
+	t.Equal(st0.height, 16, "mock stream 0 height")
+	match inp.StreamInfo(99) {
+		.Ok(_) => t.Fail("out-of-range streamIndex must fail")
+		.Err(e) => t.Assert(e.kind == .InvalidArgument, "expected InvalidArgument")
+	}
+}
+
+@Test
+pub fun TestNativeCShimEndToEndDemuxDecodeScaleAndRace(t: ^testing.Test) {
+	let shimPath = match os.LookupEnv("LIN_FFMPEG_SHIM_LIB") {
+		.Some(p) => p
+		.None => return
+	}
+	if shimPath.Len() == 0 {
+		return
+	}
+
+	let lib = match FfmpegLib.LoadShim(shimPath) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("LoadShim failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(lib.HasShim(), "expected HasShim() == true")
+
+	// Also verify LoadShimDefault resolves via LIN_FFMPEG_SHIM_LIB.
+	let libDef = match FfmpegLib.LoadShimDefault() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("LoadShimDefault failed: " + e.ToString())
+			return
+		}
+	}
+	t.Assert(libDef.HasShim(), "expected LoadShimDefault().HasShim() == true")
+
+	// 1. Demux: Open -> StreamCount -> StreamInfo -> ReadPacketBytes until EOF.
+	var inp = match MediaInput.Open(lib, "synthetic://demo.mp4") {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("MediaInput.Open failed: " + e.ToString())
+			return
+		}
+	}
+	let sc = match inp.StreamCount() {
+		.Ok(n) => n
+		.Err(e) => {
+			t.Fail("StreamCount failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(sc, 2, "native shim stream count")
+	let vInfo = match inp.StreamInfo(0) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("StreamInfo(0) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(vInfo.codecId, AV_CODEC_ID_H264, "native video stream codecId")
+	t.Equal(vInfo.width, 16, "native video width")
+	t.Equal(vInfo.height, 12, "native video height")
+	let aInfo = match inp.StreamInfo(1) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("StreamInfo(1) failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(aInfo.sampleRate, 48000, "native audio sampleRate")
+	t.Equal(aInfo.channels, 2, "native audio channels")
+
+	let videoPackets: List[struct(I64, List[U8])] = []
+	var totalPkts: I64 = 0
+	for true {
+		match inp.ReadPacketBytes() {
+			.Ok(.Some(pkt)) => {
+				totalPkts += 1
+				if pkt.0 == 0 {
+					videoPackets.Push(.(pkt.1, pkt.3))
+				}
+			}
+			.Ok(.None) => break
+			.Err(e) => {
+				t.Fail("ReadPacketBytes failed: " + e.ToString())
+				return
+			}
+		}
+	}
+	t.Equal(totalPkts, 3, "expected 3 packets before EOF")
+	t.Equal(videoPackets.Len(), 2, "expected 2 video packets")
+	inp.Close()
+	inp.Close() // idempotent double close
+	t.Assert(inp.IsClosed(), "MediaInput closed")
+	match inp.StreamCount() {
+		.Ok(_) => t.Fail("StreamCount after Close must fail")
+		.Err(e) => t.Assert(e.kind == .Closed, "expected Closed")
+	}
+
+	// 2. Decode video packets -> ReceiveFrame -> FrameToRgba -> SwsScaler bilinear 16x12 -> 8x6 + CRC32.
+	var dec = match VideoDecoder.OpenById(lib, AV_CODEC_ID_H264, "") {
+		.Ok(d) => d
+		.Err(e) => {
+			t.Fail("VideoDecoder.OpenById failed: " + e.ToString())
+			return
+		}
+	}
+	var scaler = match SwsScaler.New(lib, 16, 12, AV_PIX_FMT_RGBA, 8, 6, AV_PIX_FMT_RGBA) {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("SwsScaler.New failed: " + e.ToString())
+			return
+		}
+	}
+
+	var firstScaledCrc: U32 = 0u32
+	var pi: I64 = 0
+	for pi < videoPackets.Len() {
+		let vp = videoPackets[pi]
+		match dec.SendPacket(vp.1.AsSlice(), vp.0, vp.0) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("SendPacket failed: " + e.ToString())
+				return
+			}
+		}
+		let frm = match dec.ReceiveFrame() {
+			.Ok(.Some(f)) => f
+			.Ok(.None) => {
+				t.Fail("unexpected EOF from ReceiveFrame")
+				return
+			}
+			.Err(e) => {
+				t.Fail("ReceiveFrame failed: " + e.ToString())
+				return
+			}
+		}
+		t.Equal(frm.width, 16, "decoded frame width")
+		t.Equal(frm.height, 12, "decoded frame height")
+		t.Equal(frm.pts, vp.0, "decoded frame pts")
+		t.Equal(frm.data.Len(), 16 * 12 * 4, "decoded RGBA byte len")
+
+		let rgba = match dec.FrameToRgba() {
+			.Ok(f) => f
+			.Err(e) => {
+				t.Fail("FrameToRgba failed: " + e.ToString())
+				return
+			}
+		}
+		t.Equal(rgba.data.Len(), 16 * 12 * 4, "FrameToRgba byte len")
+
+		var scaled = List[U8].WithCapacity(8 * 6 * 4)
+		var zi: I64 = 0
+		for zi < 8 * 6 * 4 {
+			scaled.Push(0u8)
+			zi += 1
+		}
+		match scaler.ScaleInto(rgba.data.AsSlice(), var scaled) {
+			.Ok(_) => {}
+			.Err(e) => {
+				t.Fail("ScaleInto failed: " + e.ToString())
+				return
+			}
+		}
+		let crc = SimpleCrc32(scaled.AsSlice())
+		t.Assert(crc != 0u32, "scaled RGBA CRC32 must be non-zero")
+		if pi == 0 {
+			firstScaledCrc = crc
+		} else {
+			t.Assert(crc != firstScaledCrc, "distinct input frames must produce distinct scaled RGBA CRCs")
+		}
+		pi += 1
+	}
+
+	// Drain decoder to EOF.
+	match dec.Flush() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Flush failed: " + e.ToString())
+			return
+		}
+	}
+	match dec.ReceiveFrame() {
+		.Ok(.None) => {}
+		.Ok(.Some(_)) => t.Fail("expected EOF after drain")
+		.Err(e) => t.Fail("expected EOF after drain, got: " + e.ToString())
+	}
+	dec.Close()
+	dec.Close()
+	scaler.Close()
+	scaler.Close()
+
+	// 3. Concurrent multi-worker native shim decode + scale verification (--race clean).
+	let tasks: List[Task[U32]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let workerLib = lib
+		let pktData = videoPackets[0].1
+		tasks.Push(spawn {
+			var wd = match VideoDecoder.OpenById(workerLib, AV_CODEC_ID_H264, "") {
+				.Ok(d) => d
+				.Err(_) => return 0u32
+			}
+			defer {
+				wd.Close()
+			}
+			match wd.SendPacket(pktData.AsSlice(), 0, 0) {
+				.Ok(_) => {}
+				.Err(_) => return 0u32
+			}
+			let wf = match wd.ReceiveFrame() {
+				.Ok(.Some(f)) => f
+				_ => return 0u32
+			}
+			var out = List[U8].WithCapacity(8 * 6 * 4)
+			var k: I64 = 0
+			for k < 8 * 6 * 4 {
+				out.Push(0u8)
+				k += 1
+			}
+			match SwsScaler.ScaleRgba(workerLib, 16, 12, wf.data.AsSlice(), 8, 6, var out) {
+				.Ok(_) => SimpleCrc32(out.AsSlice())
+				.Err(_) => 0u32
+			}
+		})
+		w += 1
+	}
+	for task in tasks {
+		let gotCrc = task.Join()
+		t.Equal(gotCrc, firstScaledCrc, "concurrent native shim decode+scale CRC must match deterministically")
+	}
+}

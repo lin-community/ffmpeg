@@ -3,10 +3,13 @@
 import core.ffi
 import dynload
 
+const MAX_SHIM_FRAME_BYTES: I64 = 134217728
+
 struct DecoderState {
 	lock: dynload.LoaderLock
 	vtable: ^FfmpegVtable
 	isVideo: Bool
+	usesShim: Bool
 	codecCtx: ?*ffi.CVoid
 	framePtr: ?*ffi.CVoid
 	packetPtr: ?*ffi.CVoid
@@ -52,6 +55,37 @@ fun OpenNativeDecoder(tbl: ^FfmpegVtable, isVideo: Bool, codecId: I32, hwDevice:
 		return .Err(FfmpegError.New(.InvalidArgument, "codecId must be positive"))
 	}
 	try ValidateOptionalNoNul(hwDevice, "hwDevice")
+	if let .Some(shim) = tbl.shim {
+		let fnOpen = shim.decoderOpen
+		var decPtr: ?*ffi.CVoid = .None
+		var rc: I32 = 0
+		if hwDevice.Len() == 0 {
+			// SAFETY: &decPtr is a valid stack slot; NULL hw_device selects software decoding.
+			rc = unsafe { fnOpen.Call(codecId, .None, &decPtr) }
+		} else {
+			let cname = try ToNulBytes(hwDevice)
+			fixed (cname) {
+				// SAFETY: cname is pinned NUL-terminated and &decPtr is a valid stack slot.
+				rc = unsafe { fnOpen.Call(codecId, .Some(cname.AsPtr()), &decPtr) }
+			}
+		}
+		if rc < 0 || decPtr == .None {
+			return .Err(AvErrorToFfmpegError(rc, "lin_ff_decoder_open failed for codecId=" + codecId.ToString(), .OpenFailed))
+		}
+		return .Ok(DecoderState{
+			lock: dynload.LoaderLock.New()
+			vtable: tbl
+			isVideo: isVideo
+			usesShim: true
+			codecCtx: decPtr
+			framePtr: .None
+			packetPtr: .None
+			closed: false
+			flushed: false
+			mockQueue: []
+			mockHead: 0
+		})
+	}
 	if hwDevice.Len() > 0 {
 		let fnFindHw = match tbl.avHwdeviceFindTypeByName {
 			.Some(f) => f
@@ -126,6 +160,7 @@ fun OpenNativeDecoder(tbl: ^FfmpegVtable, isVideo: Bool, codecId: I32, hwDevice:
 		lock: dynload.LoaderLock.New()
 		vtable: tbl
 		isVideo: isVideo
+		usesShim: false
 		codecCtx: .Some(ctx)
 		framePtr: frmOpt
 		packetPtr: pktOpt
@@ -137,7 +172,6 @@ fun OpenNativeDecoder(tbl: ^FfmpegVtable, isVideo: Bool, codecId: I32, hwDevice:
 }
 
 fun SendPacketState(state: ^DecoderState, data: Slice[U8], pts: I64, dts: I64) -> Unit ! FfmpegError {
-	_ = dts
 	state.lock.Acquire()
 	defer {
 		state.lock.Release()
@@ -191,10 +225,47 @@ fun SendPacketState(state: ^DecoderState, data: Slice[U8], pts: I64, dts: I64) -
 		state.mockQueue.Push(frame)
 		return .Ok(.())
 	}
-	// Native AVPacket field writes are gated until ABI-verified C getter/setter shims are linked.
+	if state.usesShim {
+		let shim = match state.vtable.shim {
+			.Some(s) => s
+			.None => return .Err(FfmpegError.New(.ShimNotLoaded, "FFmpeg C shim missing"))
+		}
+		let rawDec = match state.codecCtx {
+			.Some(c) => c
+			.None => return .Err(FfmpegError.New(.Closed, "decoder handle is NULL"))
+		}
+		let n = data.Len()
+		if n > MAX_SHIM_FRAME_BYTES {
+			return .Err(FfmpegError.New(.InvalidArgument, "packet exceeds maximum allowed size"))
+		}
+		let fnSend = shim.sendPacket
+		var rc: I32 = 0
+		if n == 0 {
+			// SAFETY: rawDec is live; empty non-NULL or NULL pointer drains/sends zero-len packet.
+			rc = unsafe { fnSend.Call(rawDec, .None, 0, pts, dts) }
+		} else {
+			fixed (data) {
+				// SAFETY: data is pinned for the duration of lin_ff_send_packet with exact length n.
+				rc = unsafe {
+					fnSend.Call(rawDec, .Some(data.AsPtr()), n as I32, pts, dts)
+				}
+			}
+		}
+		if rc == LIN_FF_AGAIN {
+			return .Err(FfmpegError.WithCode(.Again, "decoder input full, call ReceiveFrame", AverrorEagain()))
+		}
+		if rc == LIN_FF_EOF {
+			return .Err(FfmpegError.WithCode(.Eof, "decoder already drained", AVERROR_EOF))
+		}
+		if rc < 0 {
+			return .Err(AvErrorToFfmpegError(rc, "lin_ff_send_packet failed", .DecodeError))
+		}
+		state.flushed = false
+		return .Ok(.())
+	}
 	.Err(FfmpegError.New(
-		.UnsupportedAbi,
-		"native avcodec_send_packet requires ABI-verified AVPacket shim for FFmpeg " + state.vtable.abiEra.ToString(),
+		.ShimNotLoaded,
+		"native SendPacket requires liblin_ffmpeg_shim (build via `make -C cshim` and set LIN_FFMPEG_SHIM_LIB)",
 	))
 }
 
@@ -221,10 +292,175 @@ fun ReceiveFrameState(state: ^DecoderState) -> ?FfmpegFrame ! FfmpegError {
 		}
 		return .Err(FfmpegError.WithCode(.Again, "decoder needs more input", AverrorEagain()))
 	}
+	if state.usesShim {
+		let shim = match state.vtable.shim {
+			.Some(s) => s
+			.None => return .Err(FfmpegError.New(.ShimNotLoaded, "FFmpeg C shim missing"))
+		}
+		let rawDec = match state.codecCtx {
+			.Some(c) => c
+			.None => return .Err(FfmpegError.New(.Closed, "decoder handle is NULL"))
+		}
+		var cap: I64 = 65536
+		var attempt: I64 = 0
+		for attempt < 2 {
+			let buf = List[U8].WithCapacity(cap)
+			var zi: I64 = 0
+			for zi < cap {
+				buf.Push(0u8)
+				zi += 1
+			}
+			var width: I32 = 0
+			var height: I32 = 0
+			var pixFmt: I32 = -1
+			var sampleRate: I32 = 0
+			var channels: I32 = 0
+			var nbSamples: I32 = 0
+			var pts: I64 = 0
+			var outLen: I32 = 0
+			var rc: I32 = 0
+			let fnRecv = shim.receiveFrame
+			fixed (buf) {
+				// SAFETY: buf is pinned with cap bytes and all out-pointers are valid stack slots.
+				rc = unsafe {
+					fnRecv.Call(
+						rawDec,
+						&width,
+						&height,
+						&pixFmt,
+						&sampleRate,
+						&channels,
+						&nbSamples,
+						&pts,
+						.Some(buf.AsPtr()),
+						cap as I32,
+						&outLen,
+					)
+				}
+			}
+			if rc == LIN_FF_EOF {
+				return .Ok(.None)
+			}
+			if rc == LIN_FF_AGAIN {
+				return .Err(FfmpegError.WithCode(.Again, "decoder needs more input", AverrorEagain()))
+			}
+			if rc == LIN_FF_ERR_SMALL_BUF && outLen > 0 && outLen as I64 <= MAX_SHIM_FRAME_BYTES {
+				cap = outLen as I64
+				attempt += 1
+				continue
+			}
+			if rc < 0 {
+				return .Err(AvErrorToFfmpegError(rc, "lin_ff_receive_frame failed", .DecodeError))
+			}
+			let n = outLen as I64
+			if n < 0 || n > cap {
+				return .Err(FfmpegError.New(.DecodeError, "shim returned out-of-range frame byte length"))
+			}
+			let payload = List[U8].WithCapacity(n)
+			if n > 0 {
+				payload.AppendSlice(buf.AsSlice()[0..n])
+			}
+			let stride: I64 = if width > 0 && height > 0 && n > 0 {
+				n / height as I64
+			} else {
+				n
+			}
+			return .Ok(.Some(FfmpegFrame{
+				width: width as I64
+				height: height as I64
+				pixelFormat: pixFmt
+				sampleRate: sampleRate as I64
+				channels: channels as I64
+				nbSamples: nbSamples as I64
+				pts: pts
+				data: payload
+				linesize: [stride]
+			}))
+		}
+		return .Err(FfmpegError.New(.DecodeError, "decoded frame exceeds MAX_SHIM_FRAME_BYTES"))
+	}
 	.Err(FfmpegError.New(
-		.UnsupportedAbi,
-		"native avcodec_receive_frame requires ABI-verified AVFrame shim for FFmpeg " + state.vtable.abiEra.ToString(),
+		.ShimNotLoaded,
+		"native ReceiveFrame requires liblin_ffmpeg_shim (build via `make -C cshim` and set LIN_FFMPEG_SHIM_LIB)",
 	))
+}
+
+fun FrameToRgbaState(state: ^DecoderState) -> FfmpegFrame ! FfmpegError {
+	state.lock.Acquire()
+	defer {
+		state.lock.Release()
+	}
+	if state.closed {
+		return .Err(FfmpegError.New(.Closed, "decoder is closed"))
+	}
+	if state.vtable.isMock {
+		return .Ok(FfmpegFrame{
+			width: 16
+			height: 16
+			pixelFormat: AV_PIX_FMT_RGBA
+			data: List[U8].WithCapacity(1024)
+			linesize: [64]
+		})
+	}
+	if !state.usesShim {
+		return .Err(FfmpegError.New(
+			.ShimNotLoaded,
+			"native FrameToRgba requires liblin_ffmpeg_shim (build via `make -C cshim` and set LIN_FFMPEG_SHIM_LIB)",
+		))
+	}
+	let shim = match state.vtable.shim {
+		.Some(s) => s
+		.None => return .Err(FfmpegError.New(.ShimNotLoaded, "FFmpeg C shim missing"))
+	}
+	let rawDec = match state.codecCtx {
+		.Some(c) => c
+		.None => return .Err(FfmpegError.New(.Closed, "decoder handle is NULL"))
+	}
+	var cap: I64 = 65536
+	var attempt: I64 = 0
+	for attempt < 2 {
+		let buf = List[U8].WithCapacity(cap)
+		var zi: I64 = 0
+		for zi < cap {
+			buf.Push(0u8)
+			zi += 1
+		}
+		var width: I32 = 0
+		var height: I32 = 0
+		var outLen: I32 = 0
+		var rc: I32 = 0
+		let fnRgba = shim.frameToRgba
+		fixed (buf) {
+			// SAFETY: buf is pinned with cap bytes and out-pointers point to valid stack slots.
+			rc = unsafe {
+				fnRgba.Call(rawDec, .Some(buf.AsPtr()), cap as I32, &width, &height, &outLen)
+			}
+		}
+		if rc == LIN_FF_ERR_SMALL_BUF && outLen > 0 && outLen as I64 <= MAX_SHIM_FRAME_BYTES {
+			cap = outLen as I64
+			attempt += 1
+			continue
+		}
+		if rc < 0 {
+			return .Err(AvErrorToFfmpegError(rc, "lin_ff_frame_to_rgba failed", .DecodeError))
+		}
+		let n = outLen as I64
+		if n < 0 || n > cap {
+			return .Err(FfmpegError.New(.DecodeError, "shim returned out-of-range RGBA frame length"))
+		}
+		let payload = List[U8].WithCapacity(n)
+		if n > 0 {
+			payload.AppendSlice(buf.AsSlice()[0..n])
+		}
+		return .Ok(FfmpegFrame{
+			width: width as I64
+			height: height as I64
+			pixelFormat: AV_PIX_FMT_RGBA
+			data: payload
+			linesize: [width as I64 * 4]
+		})
+	}
+	.Err(FfmpegError.New(.DecodeError, "RGBA frame exceeds MAX_SHIM_FRAME_BYTES"))
 }
 
 fun FlushState(state: ^DecoderState) -> Unit ! FfmpegError {
@@ -236,6 +472,24 @@ fun FlushState(state: ^DecoderState) -> Unit ! FfmpegError {
 		return .Err(FfmpegError.New(.Closed, "decoder is closed"))
 	}
 	if state.vtable.isMock {
+		state.flushed = true
+		return .Ok(.())
+	}
+	if state.usesShim {
+		let shim = match state.vtable.shim {
+			.Some(s) => s
+			.None => return .Err(FfmpegError.New(.ShimNotLoaded, "FFmpeg C shim missing"))
+		}
+		let rawDec = match state.codecCtx {
+			.Some(c) => c
+			.None => return .Err(FfmpegError.New(.Closed, "decoder handle is NULL"))
+		}
+		let fnSend = shim.sendPacket
+		// SAFETY: rawDec is live; sending NULL/0 enters drain mode.
+		let rc = unsafe { fnSend.Call(rawDec, .None, 0, 0, 0) }
+		if rc < 0 && rc != LIN_FF_EOF {
+			return .Err(AvErrorToFfmpegError(rc, "lin_ff_send_packet(drain) failed", .DecodeError))
+		}
 		state.flushed = true
 		return .Ok(.())
 	}
@@ -260,6 +514,7 @@ fun CloseState(state: ^DecoderState) {
 	var packetPtr: ?*ffi.CVoid = .None
 	var codecCtx: ?*ffi.CVoid = .None
 	var shouldFreeMock = false
+	var wasShim = false
 	let isVideo = state.isVideo
 	state.lock.Acquire()
 	if !state.closed {
@@ -273,6 +528,7 @@ fun CloseState(state: ^DecoderState) {
 		state.mockQueue.Clear()
 		state.mockHead = 0
 		shouldFreeMock = state.vtable.isMock
+		wasShim = state.usesShim
 	}
 	state.lock.Release()
 	if shouldFreeMock {
@@ -284,6 +540,18 @@ fun CloseState(state: ^DecoderState) {
 				m.audioDecFreeCount += 1
 			}
 			m.lock.Release()
+		}
+		return
+	}
+	if wasShim {
+		if codecCtx != .None {
+			if let .Some(shim) = state.vtable.shim {
+				let fnClose = shim.decoderClose
+				// SAFETY: codecCtx was allocated by lin_ff_decoder_open and is freed exactly once.
+				unsafe {
+					fnClose.Call(&codecCtx)
+				}
+			}
 		}
 		return
 	}
@@ -333,6 +601,7 @@ def VideoDecoder {
 					lock: dynload.LoaderLock.New()
 					vtable: tbl
 					isVideo: true
+					usesShim: false
 					codecCtx: .None
 					framePtr: .None
 					packetPtr: .None
@@ -356,6 +625,11 @@ def VideoDecoder {
 	/// and `.Ok(.None)` after `Flush` drains the decoder.
 	pub fun ReceiveFrame(var self) -> ?FfmpegFrame ! FfmpegError {
 		ReceiveFrameState(self.state)
+	}
+
+	/// Converts the most recently received decoded video frame to tightly packed `RGBA8888`.
+	pub fun FrameToRgba(var self) -> FfmpegFrame ! FfmpegError {
+		FrameToRgbaState(self.state)
 	}
 
 	/// Marks the decoder for draining / resets buffered decoder state.
@@ -408,6 +682,7 @@ def AudioDecoder {
 					lock: dynload.LoaderLock.New()
 					vtable: tbl
 					isVideo: false
+					usesShim: false
 					codecCtx: .None
 					framePtr: .None
 					packetPtr: .None
@@ -431,6 +706,11 @@ def AudioDecoder {
 	/// and `.Ok(.None)` after `Flush` drains the decoder.
 	pub fun ReceiveFrame(var self) -> ?FfmpegFrame ! FfmpegError {
 		ReceiveFrameState(self.state)
+	}
+
+	/// Converts the most recently received decoded video frame to tightly packed `RGBA8888`.
+	pub fun FrameToRgba(var self) -> FfmpegFrame ! FfmpegError {
+		FrameToRgbaState(self.state)
 	}
 
 	/// Marks the decoder for draining / resets buffered decoder state.

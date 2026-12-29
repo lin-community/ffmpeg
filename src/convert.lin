@@ -9,6 +9,13 @@ struct SwsState {
 	lock: dynload.LoaderLock
 	vtable: ^FfmpegVtable
 	swsCtx: ?*ffi.CVoid
+	usesShim: Bool
+	srcW: I64
+	srcH: I64
+	srcFmt: I32
+	dstW: I64
+	dstH: I64
+	dstFmt: I32
 	srcMinBytes: I64
 	dstMinBytes: I64
 	closed: Bool
@@ -49,6 +56,33 @@ def SwsScaler {
 					lock: dynload.LoaderLock.New()
 					vtable: tbl
 					swsCtx: .None
+					usesShim: false
+					srcW: srcW
+					srcH: srcH
+					srcFmt: srcFmt
+					dstW: dstW
+					dstH: dstH
+					dstFmt: dstFmt
+					srcMinBytes: bounds.0
+					dstMinBytes: bounds.1
+					closed: false
+				}
+			})
+		}
+
+		if tbl.shim != .None && srcFmt == AV_PIX_FMT_RGBA && dstFmt == AV_PIX_FMT_RGBA {
+			return .Ok(SwsScaler{
+				state: box SwsState{
+					lock: dynload.LoaderLock.New()
+					vtable: tbl
+					swsCtx: .None
+					usesShim: true
+					srcW: srcW
+					srcH: srcH
+					srcFmt: srcFmt
+					dstW: dstW
+					dstH: dstH
+					dstFmt: dstFmt
 					srcMinBytes: bounds.0
 					dstMinBytes: bounds.1
 					closed: false
@@ -83,11 +117,35 @@ def SwsScaler {
 				lock: dynload.LoaderLock.New()
 				vtable: tbl
 				swsCtx: ctx
+				usesShim: false
+				srcW: srcW
+				srcH: srcH
+				srcFmt: srcFmt
+				dstW: dstW
+				dstH: dstH
+				dstFmt: dstFmt
 				srcMinBytes: bounds.0
 				dstMinBytes: bounds.1
 				closed: false
 			}
 		})
+	}
+
+	/// Convenience one-shot RGBA8888 bilinear scaling via `liblin_ffmpeg_shim` (`lin_ff_sws_scale_rgba`).
+	pub fun ScaleRgba(
+		lib: FfmpegLib,
+		srcW: I64,
+		srcH: I64,
+		srcRgba: Slice[U8],
+		dstW: I64,
+		dstH: I64,
+		var dstRgba: List[U8],
+	) -> Unit ! FfmpegError {
+		var scaler = try SwsScaler.New(lib, srcW, srcH, AV_PIX_FMT_RGBA, dstW, dstH, AV_PIX_FMT_RGBA)
+		defer {
+			scaler.Close()
+		}
+		scaler.ScaleInto(srcRgba, var dstRgba)
 	}
 
 	/// Scales `srcRgbaOrPlanes` into pre-allocated `dst`, enforcing strict buffer bounds.
@@ -115,10 +173,35 @@ def SwsScaler {
 			_ = CopySliceIntoList(srcRgbaOrPlanes, var dst)
 			return .Ok(.())
 		}
-		// Native sws_scale requires planar pointer/stride arrays matching an ABI-verified shim.
+		if state.usesShim {
+			let shim = match state.vtable.shim {
+				.Some(s) => s
+				.None => return .Err(FfmpegError.New(.ShimNotLoaded, "FFmpeg C shim missing"))
+			}
+			let fnScale = shim.swsScaleRgba
+			var rc: I32 = 0
+			fixed (srcRgbaOrPlanes, dst) {
+				// SAFETY: Both buffers are pinned and verified >= srcMinBytes / dstMinBytes.
+				rc = unsafe {
+					fnScale.Call(
+						state.srcW as I32,
+						state.srcH as I32,
+						srcRgbaOrPlanes.AsPtr(),
+						state.dstW as I32,
+						state.dstH as I32,
+						dst.AsPtr(),
+						dst.Len() as I32,
+					)
+				}
+			}
+			if rc < 0 {
+				return .Err(AvErrorToFfmpegError(rc, "lin_ff_sws_scale_rgba failed", .EncodeError))
+			}
+			return .Ok(.())
+		}
 		.Err(FfmpegError.New(
-			.UnsupportedAbi,
-			"native sws_scale requires ABI-verified planar shim for FFmpeg " + state.vtable.abiEra.ToString(),
+			.ShimNotLoaded,
+			"native ScaleInto requires liblin_ffmpeg_shim (build via `make -C cshim` and set LIN_FFMPEG_SHIM_LIB)",
 		))
 	}
 

@@ -13,6 +13,8 @@ pub enum FfmpegErrorKind {
 	SymbolNotFound
 	/// Loaded FFmpeg library versions are unsupported or belong to mixed major eras.
 	UnsupportedAbi
+	/// Native FFmpeg C ABI shim (`liblin_ffmpeg_shim`) is not loaded (build `cshim/` and set `LIN_FFMPEG_SHIM_LIB`).
+	ShimNotLoaded
 	/// Operation attempted after the handle was already closed.
 	Closed
 	/// Input argument was empty, contained a NUL byte, or violated numeric bounds.
@@ -38,6 +40,7 @@ def FfmpegErrorKind: ToString {
 			.LibraryNotFound => "library not found"
 			.SymbolNotFound => "symbol not found"
 			.UnsupportedAbi => "unsupported ABI"
+			.ShimNotLoaded => "shim not loaded"
 			.Closed => "closed"
 			.InvalidArgument => "invalid argument"
 			.OpenFailed => "open failed"
@@ -67,6 +70,10 @@ def FfmpegErrorKind: Eq {
 			}
 			.UnsupportedAbi => match other {
 				.UnsupportedAbi => true
+				_ => false
+			}
+			.ShimNotLoaded => match other {
+				.ShimNotLoaded => true
 				_ => false
 			}
 			.Closed => match other {

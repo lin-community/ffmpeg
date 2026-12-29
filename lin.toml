@@ -3,8 +3,8 @@ name = "ffmpeg"
 version = "0.1.1"
 lin = ">=0.22.0"
 entry = "src"
-description = "EXPERIMENTAL (symbol probe + offline mock backend only): cross-platform dynamic loader wrapper for FFmpeg 6/7/8 via dynload. Native packet/frame/scaling calls return .UnsupportedAbi until C ABI shims are linked."
-description_zh = "实验性（仅符号探测 + 离线 Mock 后端）：基于 dynload 动态加载的 FFmpeg 6/7/8 包装库。因跨主版本 C 结构体偏移差异，真库编解码/缩放/重采样接口当前统一返回 .UnsupportedAbi。"
+description = "Cross-platform dynamic FFmpeg 6/7/8 bindings via dynload with an ABI-stable flat C shim (cshim/) for demuxing, decoding, RGBA conversion, and libswscale scaling, plus an offline mock backend."
+description_zh = "基于 dynload 的跨平台 FFmpeg 6/7/8 动态绑定库，内置 ABI 稳定 C Shim（cshim/）支持真实解复用、解码、RGBA 转换与 libswscale 缩放，并提供离线 Mock 后端。"
 license = "Apache-2.0"
 
 [dependencies]

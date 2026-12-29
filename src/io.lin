@@ -3,10 +3,29 @@
 import core.ffi
 import dynload
 
+const MAX_SHIM_PACKET_BYTES: I64 = 67108864
+pub const AV_CODEC_ID_H264: I32 = 27
+pub const AV_CODEC_ID_AAC: I32 = 86018
+
+/// Metadata for a single elementary stream returned by `MediaInput.StreamInfo`.
+pub struct StreamInfo {
+	pub streamIndex: I32
+	pub mediaType: I32
+	pub codecId: I32
+	pub width: I64
+	pub height: I64
+	pub sampleRate: I64
+	pub channels: I64
+	pub timebaseNum: I32
+	pub timebaseDen: I32
+	pub duration: I64
+}
+
 struct MediaInputState {
 	lock: dynload.LoaderLock
 	vtable: ^FfmpegVtable
 	fmtCtx: ?*ffi.CVoid
+	usesShim: Bool
 	closed: Bool
 	mockCursor: I64
 	streamCount: I64
@@ -40,9 +59,36 @@ def MediaInput {
 					lock: dynload.LoaderLock.New()
 					vtable: tbl
 					fmtCtx: .None
+					usesShim: false
 					closed: false
 					mockCursor: 0
 					streamCount: sc
+				}
+			})
+		}
+
+		// Prefer ABI-stable C shim when loaded (`LIN_FFMPEG_SHIM_LIB` / `LoadShim`).
+		if let .Some(shim) = tbl.shim {
+			let cpath = try ToNulBytes(path)
+			let fnOpen = shim.openInput
+			var ctx: ?*ffi.CVoid = .None
+			var openRc: I32 = 0
+			fixed (cpath) {
+				// SAFETY: cpath is pinned and NUL-terminated; &ctx is a valid local slot.
+				openRc = unsafe { fnOpen.Call(cpath.AsPtr(), &ctx) }
+			}
+			if openRc < 0 || ctx == .None {
+				return .Err(AvErrorToFfmpegError(openRc, "lin_ff_open_input failed: " + path, .OpenFailed))
+			}
+			return .Ok(MediaInput{
+				state: box MediaInputState{
+					lock: dynload.LoaderLock.New()
+					vtable: tbl
+					fmtCtx: ctx
+					usesShim: true
+					closed: false
+					mockCursor: 0
+					streamCount: 0
 				}
 			})
 		}
@@ -60,11 +106,12 @@ def MediaInput {
 			.None => return .Err(FfmpegError.New(.SymbolNotFound, "avformat_close_input missing"))
 		}
 
+		let cpath = try ToNulBytes(path)
 		var ctx: ?*ffi.CVoid = .None
-		let openRc = try WithFfmpegCString(path) { cpath =>
-			unsafe {
-				fnOpen.Call(&ctx, cpath, .None, .None)
-			}
+		var openRc: I32 = 0
+		fixed (cpath) {
+			// SAFETY: cpath is pinned and NUL-terminated; &ctx is a valid local slot.
+			openRc = unsafe { fnOpen.Call(&ctx, cpath.AsPtr(), .None, .None) }
 		}
 		if openRc < 0 {
 			return .Err(AvErrorToFfmpegError(openRc, "avformat_open_input failed: " + path, .OpenFailed))
@@ -93,6 +140,7 @@ def MediaInput {
 				lock: dynload.LoaderLock.New()
 				vtable: tbl
 				fmtCtx: .Some(rawCtx)
+				usesShim: false
 				closed: false
 				mockCursor: 0
 				streamCount: 0
@@ -113,10 +161,127 @@ def MediaInput {
 		if state.vtable.isMock {
 			return .Ok(state.streamCount)
 		}
-		// Native struct field offsets are intentionally not dereferenced without verified C headers.
+		if state.usesShim {
+			let shim = match state.vtable.shim {
+				.Some(s) => s
+				.None => return .Err(FfmpegError.New(.ShimNotLoaded, "FFmpeg C shim missing"))
+			}
+			let rawCtx = match state.fmtCtx {
+				.Some(p) => p
+				.None => return .Err(FfmpegError.New(.Closed, "MediaInput context is NULL"))
+			}
+			let fnCnt = shim.streamCount
+			// SAFETY: rawCtx is a live handle returned by lin_ff_open_input.
+			let cnt = unsafe { fnCnt.Call(rawCtx) }
+			if cnt < 0 {
+				return .Err(AvErrorToFfmpegError(cnt, "lin_ff_stream_count failed", .OpenFailed))
+			}
+			return .Ok(cnt as I64)
+		}
 		.Err(FfmpegError.New(
-			.UnsupportedAbi,
-			"native AVFormatContext nb_streams getter requires ABI-verified shim for FFmpeg " + state.vtable.abiEra.ToString(),
+			.ShimNotLoaded,
+			"native StreamCount requires liblin_ffmpeg_shim (build via `make -C cshim` and set LIN_FFMPEG_SHIM_LIB)",
+		))
+	}
+
+	/// Returns stream metadata (`StreamInfo`) for `streamIndex`.
+	pub fun StreamInfo(self, streamIndex: I32) -> StreamInfo ! FfmpegError {
+		if streamIndex < 0 {
+			return .Err(FfmpegError.New(.InvalidArgument, "streamIndex must be non-negative"))
+		}
+		let state = self.state
+		state.lock.Acquire()
+		defer {
+			state.lock.Release()
+		}
+		if state.closed {
+			return .Err(FfmpegError.New(.Closed, "MediaInput is closed"))
+		}
+		if state.vtable.isMock {
+			if streamIndex as I64 >= state.streamCount {
+				return .Err(FfmpegError.New(.InvalidArgument, "streamIndex out of range"))
+			}
+			if streamIndex == 0 {
+				return .Ok(StreamInfo{
+					streamIndex: 0
+					mediaType: 0
+					codecId: AV_CODEC_ID_H264
+					width: 16
+					height: 16
+					sampleRate: 0
+					channels: 0
+					timebaseNum: 1
+					timebaseDen: 90000
+					duration: 90000
+				})
+			}
+			return .Ok(StreamInfo{
+				streamIndex: streamIndex
+				mediaType: 1
+				codecId: AV_CODEC_ID_AAC
+				width: 0
+				height: 0
+				sampleRate: 48000
+				channels: 2
+				timebaseNum: 1
+				timebaseDen: 48000
+				duration: 48000
+			})
+		}
+		if state.usesShim {
+			let shim = match state.vtable.shim {
+				.Some(s) => s
+				.None => return .Err(FfmpegError.New(.ShimNotLoaded, "FFmpeg C shim missing"))
+			}
+			let rawCtx = match state.fmtCtx {
+				.Some(p) => p
+				.None => return .Err(FfmpegError.New(.Closed, "MediaInput context is NULL"))
+			}
+			var mediaType: I32 = -1
+			var codecId: I32 = 0
+			var width: I32 = 0
+			var height: I32 = 0
+			var sampleRate: I32 = 0
+			var channels: I32 = 0
+			var tbNum: I32 = 0
+			var tbDen: I32 = 0
+			var duration: I64 = 0
+			let fnInfo = shim.streamInfo
+			// SAFETY: rawCtx is live and all out-pointers point to valid stack variables.
+			let rc = unsafe {
+				fnInfo.Call(
+					rawCtx,
+					streamIndex,
+					&mediaType,
+					&codecId,
+					&width,
+					&height,
+					&sampleRate,
+					&channels,
+					&tbNum,
+					&tbDen,
+					&duration,
+				)
+			}
+			if rc < 0 {
+				return .Err(AvErrorToFfmpegError(rc, "lin_ff_stream_info failed", .InvalidArgument))
+			}
+			return .Ok(StreamInfo{
+				streamIndex: streamIndex
+				mediaType: mediaType
+				codecId: codecId
+				width: width as I64
+				height: height as I64
+				sampleRate: sampleRate as I64
+				channels: channels as I64
+				timebaseNum: tbNum
+				timebaseDen: tbDen
+				duration: duration
+			})
+		}
+		.Err(FfmpegError.New(
+			.ShimNotLoaded,
+			"native StreamInfo requires liblin_ffmpeg_shim (build via `make -C cshim` and set LIN_FFMPEG_SHIM_LIB)",
 		))
 	}
 
@@ -153,10 +318,63 @@ def MediaInput {
 			state.mockCursor = idx + 1
 			return .Ok(.Some(.(streamIndex, pts, keyframe, dataCopy)))
 		}
-		// Native AVPacket field extraction is intentionally gated until verified C getter shims are linked.
+		if state.usesShim {
+			let shim = match state.vtable.shim {
+				.Some(s) => s
+				.None => return .Err(FfmpegError.New(.ShimNotLoaded, "FFmpeg C shim missing"))
+			}
+			let rawCtx = match state.fmtCtx {
+				.Some(p) => p
+				.None => return .Err(FfmpegError.New(.Closed, "MediaInput context is NULL"))
+			}
+			var cap: I64 = 65536
+			var attempt: I64 = 0
+			for attempt < 2 {
+				let buf = List[U8].WithCapacity(cap)
+				var zi: I64 = 0
+				for zi < cap {
+					buf.Push(0u8)
+					zi += 1
+				}
+				var streamIdx: I32 = 0
+				var pts: I64 = 0
+				var dts: I64 = 0
+				var keyframe: I32 = 0
+				var outLen: I32 = 0
+				var rc: I32 = 0
+				let fnRead = shim.readPacket
+				fixed (buf) {
+					// SAFETY: buf is pinned with cap bytes and all out-pointers are valid stack slots.
+					rc = unsafe {
+						fnRead.Call(rawCtx, &streamIdx, &pts, &dts, &keyframe, .Some(buf.AsPtr()), cap as I32, &outLen)
+					}
+				}
+				if rc == LIN_FF_EOF {
+					return .Ok(.None)
+				}
+				if rc == LIN_FF_ERR_SMALL_BUF && outLen > 0 && outLen as I64 <= MAX_SHIM_PACKET_BYTES {
+					cap = outLen as I64
+					attempt += 1
+					continue
+				}
+				if rc < 0 {
+					return .Err(AvErrorToFfmpegError(rc, "lin_ff_read_packet failed", .DecodeError))
+				}
+				let n = outLen as I64
+				if n < 0 || n > cap {
+					return .Err(FfmpegError.New(.DecodeError, "shim returned out-of-range packet length"))
+				}
+				let pkt = List[U8].WithCapacity(n)
+				if n > 0 {
+					pkt.AppendSlice(buf.AsSlice()[0..n])
+				}
+				return .Ok(.Some(.(streamIdx, pts, keyframe != 0, pkt)))
+			}
+			return .Err(FfmpegError.New(.DecodeError, "packet exceeds MAX_SHIM_PACKET_BYTES"))
+		}
 		.Err(FfmpegError.New(
-			.UnsupportedAbi,
-			"native AVPacket field reader requires ABI-verified shim for FFmpeg " + state.vtable.abiEra.ToString(),
+			.ShimNotLoaded,
+			"native ReadPacketBytes requires liblin_ffmpeg_shim (build via `make -C cshim` and set LIN_FFMPEG_SHIM_LIB)",
 		))
 	}
 
@@ -175,12 +393,14 @@ def MediaInput {
 		let state = self.state
 		var ctxToFree: ?*ffi.CVoid = .None
 		var shouldFreeMock = false
+		var wasShim = false
 		state.lock.Acquire()
 		if !state.closed {
 			state.closed = true
 			ctxToFree = state.fmtCtx
 			state.fmtCtx = .None
 			shouldFreeMock = state.vtable.isMock
+			wasShim = state.usesShim
 		}
 		state.lock.Release()
 		if shouldFreeMock {
@@ -192,6 +412,16 @@ def MediaInput {
 			return
 		}
 		if ctxToFree != .None {
+			if wasShim {
+				if let .Some(shim) = state.vtable.shim {
+					let fnClose = shim.closeInput
+					// SAFETY: ctxToFree was allocated by lin_ff_open_input and is freed exactly once.
+					unsafe {
+						fnClose.Call(&ctxToFree)
+					}
+				}
+				return
+			}
 			if let .Some(fnClose) = state.vtable.avformatCloseInput {
 				// SAFETY: ctxToFree was allocated by avformat_open_input and is freed exactly once.
 				unsafe {
@@ -250,20 +480,21 @@ def MediaOutput {
 			.Some(f) => f
 			.None => return .Err(FfmpegError.New(.SymbolNotFound, "avformat_alloc_output_context2 missing"))
 		}
+		let cpath = try ToNulBytes(path)
 		var ctx: ?*ffi.CVoid = .None
-		let rc = try WithFfmpegCString(path) { cpath =>
-			if formatName.Len() == 0 {
-				// SAFETY: &ctx is a valid local slot and cpath is NUL-terminated for the call.
-				return unsafe { fnAlloc.Call(&ctx, .None, .None, cpath) }
+		var rc: I32 = 0
+		if formatName.Len() == 0 {
+			fixed (cpath) {
+				// SAFETY: &ctx is a valid local slot and cpath is pinned NUL-terminated.
+				rc = unsafe { fnAlloc.Call(&ctx, .None, .None, cpath.AsPtr()) }
 			}
-			match WithFfmpegCString(formatName, cfmt => {
-				// SAFETY: &ctx is valid; cfmt and cpath are NUL-terminated for the call.
-				unsafe {
-					fnAlloc.Call(&ctx, .None, .Some(cfmt), cpath)
+		} else {
+			let cfmt = try ToNulBytes(formatName)
+			fixed (cpath, cfmt) {
+				// SAFETY: &ctx is valid; cfmt and cpath are pinned NUL-terminated.
+				rc = unsafe {
+					fnAlloc.Call(&ctx, .None, .Some(cfmt.AsPtr()), cpath.AsPtr())
 				}
-			}) {
-				.Ok(r) => r
-				.Err(_) => AVERROR_EINVAL
 			}
 		}
 		if rc < 0 || ctx == .None {
