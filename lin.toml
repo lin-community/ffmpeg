@@ -1,7 +1,7 @@
 [package]
 name = "ffmpeg"
 version = "0.1.1"
-lin = ">=0.22.0"
+lin = ">=0.22.0-rc.1"
 entry = "src"
 description = "Cross-platform dynamic FFmpeg 6/7/8 bindings via dynload with an ABI-stable flat C shim (cshim/) for demuxing, decoding, RGBA conversion, and libswscale scaling, plus an offline mock backend."
 description_zh = "基于 dynload 的跨平台 FFmpeg 6/7/8 动态绑定库，内置 ABI 稳定 C Shim（cshim/）支持真实解复用、解码、RGBA 转换与 libswscale 缩放，并提供离线 Mock 后端。"
