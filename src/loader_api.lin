@@ -1,0 +1,471 @@
+//! FFmpeg shim loading, mock backend adapter, and `FfmpegLib` lifecycle.
+
+import core.ffi
+import dynload
+import std.ffi as sffi
+import std.os
+
+fun CloseAllHandles(handles: List[dynload.DynHandle]) {
+	for h in handles {
+		dynload.Close(h)
+	}
+}
+
+fun NewEmptyInner() -> ^FfmpegLibInner {
+	box FfmpegLibInner{
+		lock: dynload.LoaderLock.New()
+		current: .None
+		mockTable: .None
+		handles: List[dynload.DynHandle].New()
+		retiredTables: List[^FfmpegVtable].New()
+		retiredCount: 0
+	}
+}
+
+fun PublishVtable(inner: ^FfmpegLibInner, handle: dynload.DynHandle, tbl: ^FfmpegVtable) {
+	inner.lock.Acquire()
+	defer {
+		inner.lock.Release()
+	}
+	if let .Some(prev) = inner.current {
+		inner.retiredTables.Push(prev)
+		inner.retiredCount += 1
+	}
+	inner.handles.Push(handle)
+	inner.current = .Some(tbl)
+}
+
+fun LoadCandidatesIntoInner(
+	inner: ^FfmpegLibInner,
+	candidates: List[String],
+	resolver: (dynload.DynHandle, String) -> ^FfmpegVtable ! dynload.DynError,
+) -> Unit ! dynload.DynError {
+	if candidates.Len() == 0 {
+		return .Err(dynload.DynError.New(.NoCandidates, "no dynamic library candidates supplied"))
+	}
+	var tried = ""
+	var resolverErr: ?dynload.DynError = .None
+	var openErr: ?dynload.DynError = .None
+	var i: I64 = 0
+	for i < candidates.Len() {
+		let cand = candidates[i]
+		if tried != "" {
+			tried = tried + ", "
+		}
+		tried = tried + cand
+		match dynload.Open(cand) {
+			.Ok(handle) => match resolver(handle, cand) {
+				.Ok(tbl) => {
+					PublishVtable(inner, handle, tbl)
+					return .Ok(.())
+				}
+				.Err(err) => {
+					dynload.Close(handle)
+					if resolverErr == .None {
+						resolverErr = .Some(err)
+					}
+				}
+			}
+			.Err(err) => {
+				if openErr == .None {
+					openErr = .Some(err)
+				}
+			}
+		}
+		i += 1
+	}
+	if let .Some(err) = resolverErr {
+		return .Err(dynload.DynError.New(err.kind, err.message + " (tried: " + tried + ")"))
+	}
+	if let .Some(err) = openErr {
+		return .Err(dynload.DynError.New(err.kind, err.message + " (tried: " + tried + ")"))
+	}
+	.Err(dynload.DynError.New(.NoCandidates, "no dynamic library candidate succeeded (tried: " + tried + ")"))
+}
+
+fun LoadIntoInner(inner: ^FfmpegLibInner, dir: String) -> Unit ! FfmpegError {
+	let candidates = ResolveLibraryCandidates(.AvFormat, dir)
+	let abiErrSlot: ^?FfmpegError = box .None
+	match LoadCandidatesIntoInner(inner, candidates, (handle, path) => { ResolveAllLibraries(handle, path, dir, abiErrSlot) }) {
+		.Ok(_) => .Ok(.())
+		.Err(err) => {
+			if let .Some(abiErr) = *abiErrSlot {
+				return .Err(abiErr)
+			}
+			.Err(MapDynError(err))
+		}
+	}
+}
+
+/// Returns the active `FfmpegVtable`, or `.NotLoaded` if neither native libraries nor a mock backend are loaded.
+pub fun ActiveVtable(lib: FfmpegLib) -> ^FfmpegVtable ! FfmpegError {
+	let inner = lib.inner
+	inner.lock.Acquire()
+	defer {
+		inner.lock.Release()
+	}
+	if let .Some(m) = inner.mockTable {
+		return .Ok(m)
+	}
+	match inner.current {
+		.Some(tbl) => .Ok(tbl)
+		.None => .Err(FfmpegError.New(.NotLoaded, "FFmpeg library is not loaded"))
+	}
+}
+
+/// Resolves candidate paths for `liblin_ffmpeg_shim` checking `LIN_FFMPEG_SHIM_LIB`, `dir`, and OS names.
+pub fun ResolveShimCandidates(explicitPath: String, dir: String) -> List[String] {
+	let out: List[String] = []
+	if explicitPath.Len() > 0 {
+		out.Push(explicitPath)
+		return out
+	}
+	if let .Some(envPath) = os.LookupEnv("LIN_FFMPEG_SHIM_LIB") {
+		if envPath.Len() > 0 {
+			out.Push(envPath)
+		}
+	}
+	let names: List[String] = [
+		"liblin_ffmpeg_shim.dylib", "liblin_ffmpeg_shim.so", "lin_ffmpeg_shim.dll",
+	]
+	if dir.Len() > 0 {
+		for nm in names {
+			out.Push(dir + "/" + nm)
+		}
+	}
+	for nm in names {
+		out.Push(nm)
+	}
+	out
+}
+
+fun LoadShimFromHandle(
+	handle: dynload.DynHandle,
+	libPath: String,
+	abiErrSlot: ^?FfmpegError,
+) -> ^FfmpegShimVtable ! dynload.DynError {
+	let sAbi = try dynload.Sym(handle, "lin_ff_abi_version")
+	let sOpen = try dynload.Sym(handle, "lin_ff_open_input")
+	let sClose = try dynload.Sym(handle, "lin_ff_close_input")
+	let sCnt = try dynload.Sym(handle, "lin_ff_stream_count")
+	let sInfo = try dynload.Sym(handle, "lin_ff_stream_info")
+	let sRead = try dynload.Sym(handle, "lin_ff_read_packet")
+	let sDecOpen = try dynload.Sym(handle, "lin_ff_decoder_open")
+	let sDecClose = try dynload.Sym(handle, "lin_ff_decoder_close")
+	let sSend = try dynload.Sym(handle, "lin_ff_send_packet")
+	let sRecv = try dynload.Sym(handle, "lin_ff_receive_frame")
+	let sRgba = try dynload.Sym(handle, "lin_ff_frame_to_rgba")
+	let sScale = try dynload.Sym(handle, "lin_ff_sws_scale_rgba")
+
+	let fnAbi = sAbi.AsFunc[() -> U32]()
+	// SAFETY: lin_ff_abi_version takes no arguments and returns uint32_t ABI version.
+	let ver = unsafe { fnAbi.Call() }
+	if ver != LIN_FF_ABI_VERSION {
+		*abiErrSlot = .Some(FfmpegError.New(
+			.UnsupportedAbi,
+			"FFmpeg C shim ABI version mismatch: expected " + LIN_FF_ABI_VERSION.ToString() + ", got " + ver.ToString(),
+		))
+		return .Err(dynload.DynError.New(.SymbolNotFound, "FFmpeg C shim ABI version mismatch"))
+	}
+
+	.Ok(box FfmpegShimVtable{
+		abiVersion: ver
+		libPath: libPath
+		handle: handle
+		abiVersionFn: fnAbi
+		openInput: sOpen.AsFunc[(*U8, *?*ffi.CVoid) -> I32]()
+		closeInput: sClose.AsFunc[(*?*ffi.CVoid) -> Unit]()
+		streamCount: sCnt.AsFunc[(*ffi.CVoid) -> I32]()
+		streamInfo: sInfo.AsFunc[(*ffi.CVoid, I32, *I32, *I32, *I32, *I32, *I32, *I32, *I32, *I32, *I64) -> I32]()
+		readPacket: sRead.AsFunc[(*ffi.CVoid, *I32, *I64, *I64, *I32, ?*U8, I32, *I32) -> I32]()
+		decoderOpen: sDecOpen.AsFunc[(I32, ?*U8, *?*ffi.CVoid) -> I32]()
+		decoderClose: sDecClose.AsFunc[(*?*ffi.CVoid) -> Unit]()
+		sendPacket: sSend.AsFunc[(*ffi.CVoid, ?*U8, I32, I64, I64) -> I32]()
+		receiveFrame: sRecv.AsFunc[(*ffi.CVoid, *I32, *I32, *I32, *I32, *I32, *I32, *I64, ?*U8, I32, *I32) -> I32]()
+		frameToRgba: sRgba.AsFunc[(*ffi.CVoid, ?*U8, I32, *I32, *I32, *I32) -> I32]()
+		swsScaleRgba: sScale.AsFunc[(I32, I32, *U8, I32, I32, *U8, I32) -> I32]()
+	})
+}
+
+fun TryLoadOptionalShim(dir: String) -> ?^FfmpegShimVtable {
+	let cands = ResolveShimCandidates("", dir)
+	let abiErr: ^?FfmpegError = box .None
+	for cand in cands {
+		match dynload.Open(cand) {
+			.Ok(h) => match LoadShimFromHandle(h, cand, abiErr) {
+				.Ok(s) => return .Some(s)
+				.Err(_) => dynload.Close(h)
+			}
+			.Err(_) => {}
+		}
+	}
+	.None
+}
+
+fun BuildShimOnlyVtable(shim: ^FfmpegShimVtable) -> ^FfmpegVtable {
+	box FfmpegVtable{
+		isMock: false
+		mock: .None
+		shim: .Some(shim)
+		versions: DefaultMockVersions()
+		abiEra: 7
+		libPath: shim.libPath
+		avformatHandle: .None
+		avcodecHandle: .None
+		avutilHandle: .None
+		swscaleHandle: .None
+		swresampleHandle: .None
+		avutilVersion: .None
+		avFrameAlloc: .None
+		avFrameFree: .None
+		avFrameUnref: .None
+		avHwdeviceIterateTypes: .None
+		avHwdeviceGetTypeName: .None
+		avHwdeviceFindTypeByName: .None
+		avcodecVersion: .None
+		avcodecFindDecoder: .None
+		avcodecAllocContext3: .None
+		avcodecOpen2: .None
+		avcodecFreeContext: .None
+		avcodecSendPacket: .None
+		avcodecReceiveFrame: .None
+		avcodecFlushBuffers: .None
+		avPacketAlloc: .None
+		avPacketFree: .None
+		avPacketUnref: .None
+		avformatVersion: .None
+		avformatOpenInput: .None
+		avformatFindStreamInfo: .None
+		avformatCloseInput: .None
+		avReadFrame: .None
+		avformatAllocOutputContext2: .None
+		avformatWriteHeader: .None
+		avWriteTrailer: .None
+		avformatFreeContext: .None
+		avioOpen: .None
+		avioClosep: .None
+		swscaleVersion: .None
+		swsGetContext: .None
+		swsFreeContext: .None
+		swresampleVersion: .None
+		swrInit: .None
+		swrFree: .None
+	}
+}
+
+/// Builds a mock `FfmpegVtable` wrapping `backend` and validates its versions against FFmpeg 6/7/8.
+fun BuildMockVtable(backend: ^MockBackend) -> ^FfmpegVtable ! FfmpegError {
+	let versions = backend.lock.With(=> backend.versions)
+	let era = try ValidateFfmpegVersions(versions)
+	.Ok(box FfmpegVtable{
+		isMock: true
+		mock: .Some(backend)
+		shim: .None
+		versions: versions
+		abiEra: era
+		libPath: "<mock>"
+		avformatHandle: .None
+		avcodecHandle: .None
+		avutilHandle: .None
+		swscaleHandle: .None
+		swresampleHandle: .None
+		avutilVersion: .None
+		avFrameAlloc: .None
+		avFrameFree: .None
+		avFrameUnref: .None
+		avHwdeviceIterateTypes: .None
+		avHwdeviceGetTypeName: .None
+		avHwdeviceFindTypeByName: .None
+		avcodecVersion: .None
+		avcodecFindDecoder: .None
+		avcodecAllocContext3: .None
+		avcodecOpen2: .None
+		avcodecFreeContext: .None
+		avcodecSendPacket: .None
+		avcodecReceiveFrame: .None
+		avcodecFlushBuffers: .None
+		avPacketAlloc: .None
+		avPacketFree: .None
+		avPacketUnref: .None
+		avformatVersion: .None
+		avformatOpenInput: .None
+		avformatFindStreamInfo: .None
+		avformatCloseInput: .None
+		avReadFrame: .None
+		avformatAllocOutputContext2: .None
+		avformatWriteHeader: .None
+		avWriteTrailer: .None
+		avformatFreeContext: .None
+		avioOpen: .None
+		avioClosep: .None
+		swscaleVersion: .None
+		swsGetContext: .None
+		swsFreeContext: .None
+		swresampleVersion: .None
+		swrInit: .None
+		swrFree: .None
+	})
+}
+
+/// Creates a `FfmpegLib` backed by a custom `MockBackend` (validates ABI versions strictly).
+pub fun NewMockLib(backend: ^MockBackend) -> FfmpegLib ! FfmpegError {
+	let tbl = try BuildMockVtable(backend)
+	let inner = NewEmptyInner()
+	inner.mockTable = .Some(tbl)
+	.Ok(FfmpegLib{ inner: inner })
+}
+
+def FfmpegLib {
+	/// Loads the ABI-stable FFmpeg C shim from `LIN_FFMPEG_SHIM_LIB` or standard library search paths.
+	pub fun LoadShimDefault() -> FfmpegLib ! FfmpegError {
+		let cands = ResolveShimCandidates("", "")
+		let inner = NewEmptyInner()
+		let abiErrSlot: ^?FfmpegError = box .None
+		match LoadCandidatesIntoInner(inner, cands, (handle, p) => {
+			let shim = try LoadShimFromHandle(handle, p, abiErrSlot)
+			.Ok(BuildShimOnlyVtable(shim))
+		}) {
+			.Ok(_) => .Ok(FfmpegLib{ inner: inner })
+			.Err(err) => {
+				if let .Some(abiErr) = *abiErrSlot {
+					return .Err(abiErr)
+				}
+				.Err(FfmpegError.New(
+					.LibraryNotFound,
+					"FFmpeg C shim not found (" + err.message +
+						"); build via `make -C cshim` and set LIN_FFMPEG_SHIM_LIB",
+				))
+			}
+		}
+	}
+
+	/// Loads the ABI-stable FFmpeg C shim strictly from `shimPath`.
+	pub fun LoadShim(shimPath: String) -> FfmpegLib ! FfmpegError {
+		try ValidateNonEmptyNoNul(shimPath, "FFmpeg C shim path")
+		let inner = NewEmptyInner()
+		let abiErrSlot: ^?FfmpegError = box .None
+		match LoadCandidatesIntoInner(inner, [shimPath], (handle, p) => {
+			let shim = try LoadShimFromHandle(handle, p, abiErrSlot)
+			.Ok(BuildShimOnlyVtable(shim))
+		}) {
+			.Ok(_) => .Ok(FfmpegLib{ inner: inner })
+			.Err(err) => {
+				if let .Some(abiErr) = *abiErrSlot {
+					return .Err(abiErr)
+				}
+				.Err(MapDynError(err))
+			}
+		}
+	}
+
+	/// Returns `true` when the ABI-stable native C shim (`cshim/lin_ffmpeg_shim.h`) is active.
+	pub fun HasShim(self) -> Bool {
+		match ActiveVtable(self) {
+			.Ok(tbl) => tbl.shim != .None
+			.Err(_) => false
+		}
+	}
+
+	/// Loads FFmpeg 6/7/8 shared libraries from `LIN_FFMPEG_DIR`, `FFMPEG_LIB_PATH`, or OS defaults.
+	pub fun LoadDefault() -> FfmpegLib ! FfmpegError {
+		let inner = NewEmptyInner()
+		try LoadIntoInner(inner, "")
+		.Ok(FfmpegLib{ inner: inner })
+	}
+
+	/// Loads FFmpeg 6/7/8 shared libraries strictly from `dir`.
+	pub fun LoadFromDir(dir: String) -> FfmpegLib ! FfmpegError {
+		try ValidateNonEmptyNoNul(dir, "FFmpeg library directory")
+		let inner = NewEmptyInner()
+		try LoadIntoInner(inner, dir)
+		.Ok(FfmpegLib{ inner: inner })
+	}
+
+	/// Returns `true` when either native FFmpeg libraries or the mock backend are active.
+	pub fun IsLoaded(self) -> Bool {
+		let inner = self.inner
+		inner.lock.Acquire()
+		defer {
+			inner.lock.Release()
+		}
+		inner.mockTable != .None || inner.current != .None
+	}
+
+	/// Returns the packed version integers of all 5 FFmpeg libraries.
+	pub fun Versions(self) -> FfmpegVersions ! FfmpegError {
+		let tbl = try ActiveVtable(self)
+		.Ok(tbl.versions)
+	}
+
+	/// Returns the number of replaced native library handles retired for process lifetime.
+	pub fun RetiredCount(self) -> I64 {
+		let inner = self.inner
+		inner.lock.Acquire()
+		defer {
+			inner.lock.Release()
+		}
+		inner.retiredCount
+	}
+
+	/// Enumerates hardware decode device types reported by `av_hwdevice_iterate_types`.
+	pub fun ProbeHwDecoders(self) -> List[String] ! FfmpegError {
+		let tbl = try ActiveVtable(self)
+		if tbl.isMock {
+			let mock = match tbl.mock {
+				.Some(m) => m
+				.None => return .Err(FfmpegError.New(.NotLoaded, "mock backend missing"))
+			}
+			mock.lock.Acquire()
+			defer {
+				mock.lock.Release()
+			}
+			if mock.failHwAccel {
+				return .Err(FfmpegError.New(.HwAccelUnavailable, "no hardware decoder devices available"))
+			}
+			let out: List[String] = []
+			for name in mock.hwDecoders {
+				out.Push(name)
+			}
+			return .Ok(out)
+		}
+		let fnIter = match tbl.avHwdeviceIterateTypes {
+			.Some(f) => f
+			.None => return .Err(FfmpegError.New(.SymbolNotFound, "av_hwdevice_iterate_types missing"))
+		}
+		let fnName = match tbl.avHwdeviceGetTypeName {
+			.Some(f) => f
+			.None => return .Err(FfmpegError.New(.SymbolNotFound, "av_hwdevice_get_type_name missing"))
+		}
+		let out: List[String] = []
+		var prev: I32 = 0
+		var guard: I64 = 0
+		for guard < 128 {
+			// SAFETY: av_hwdevice_iterate_types takes the previous AVHWDeviceType enum value (0 = NONE).
+			let next = unsafe { fnIter.Call(prev) }
+			if next == 0 {
+				break
+			}
+			// SAFETY: next was just returned by av_hwdevice_iterate_types as a valid device type enum.
+			let namePtr = unsafe { fnName.Call(next) }
+			if let .Some(p) = namePtr {
+				// SAFETY: av_hwdevice_get_type_name returns a static NUL-terminated C string.
+				let name = unsafe { sffi.StringFromC(p) }
+				if name.Len() > 0 {
+					out.Push(name)
+				}
+			}
+			prev = next
+			guard += 1
+		}
+		.Ok(out)
+	}
+
+	/// Creates a loaded `FfmpegLib` backed by an offline in-memory mock for headless CI and benchmarks.
+	pub fun FromMockForTest() -> FfmpegLib {
+		let mock = NewMockBackend()
+		match NewMockLib(mock) {
+			.Ok(lib) => lib
+			.Err(err) => panic ("ffmpeg.FromMockForTest failed: " + err.ToString())
+		}
+	}
+}
