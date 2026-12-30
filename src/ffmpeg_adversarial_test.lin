@@ -270,7 +270,7 @@ fun TestStress10kMockDecoderCyclesZeroLeak(t: ^testing.Test) {
 
 @Test
 fun TestVersionSyncAndNullGuards(t: ^testing.Test) {
-	t.Equal(VERSION, "0.1.2")
+	t.Equal(VERSION, "0.1.3")
 	t.Assert(!HasNulByte(""))
 	t.Assert(!HasNulByte("video.mp4"))
 	t.Assert(HasNulByte("a\0b"))
