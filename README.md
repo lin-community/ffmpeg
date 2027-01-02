@@ -16,7 +16,7 @@ Cross-platform dynamic FFmpeg 6/7/8 bindings for [Lin](https://github.com/linlan
 
 ```toml
 [dependencies]
-"lin-community/ffmpeg" = "0.1.1"
+"lin-community/ffmpeg" = "0.1.5"
 ```
 
 ## Architecture

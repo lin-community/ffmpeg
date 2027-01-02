@@ -16,7 +16,7 @@
 
 ```toml
 [dependencies]
-"lin-community/ffmpeg" = "0.1.1"
+"lin-community/ffmpeg" = "0.1.5"
 ```
 
 ## 架构说明
